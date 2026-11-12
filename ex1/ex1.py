@@ -200,6 +200,26 @@ class LogisticsProblem(search.Problem):
         self.rest = self._metric(bridge_roads, self.bridge_ferries) if self.cuts and not rest_is_empty else None
         self.ferry_index = {f: j for j, f in enumerate(self.ferry_ids)}
 
+        # ---------- islands and crossing ferries, for _island_bound ----------
+        # island[l]: the part of the map a truck can get around in from l on roads and bridge ferries only. The
+        # crossing ferries are the other ferries (not bridges) that serve ports on two or more islands.
+        self.island = self._islands()
+        self.crossing_ferries = {j for j in self.usable_ferries if j not in self.bridge_ferries
+                                 and len({self.island[p] for p in self.ferry_links[j]}) > 1}
+        self.crossing_kmax = [0] * self.num_components          # the largest capacity of a crossing ferry
+        for j in self.crossing_ferries:
+            c = self.component[self.ferry_links[j][0]]
+            self.crossing_kmax[c] = max(self.crossing_kmax[c], self.ferry_capacity[j])
+        self.island_component = {self.island[l]: self.component[l] for l in range(n)}
+
+        # ---------- corridor cells, for rule 10 in successor() ----------
+        # A location with exactly two roads that is not a port, where no truck and no package starts, and that is no
+        # package's destination.
+        special = self.ports | set(self.goals) | {initial["Trucks"][t][0] for t in self.truck_ids} | \
+            {initial["Packages"][p][0] for p in self.package_ids}
+        self.corridor = tuple(len(self.neighbors[l]) == 2 and l not in special for l in range(n))
+        self.has_corridors = any(self.corridor)
+
         # ---------- dead sides, for the pruning in successor() ----------
         # dead_side[(u, v)]: the side of the road bridge u-v that contains v, if that side has no port.
         self.dead_side = {}
@@ -289,6 +309,29 @@ class LogisticsProblem(search.Problem):
                     seen.add(v)
                     stack.append(v)
         return seen
+
+    def _islands(self):
+        """A number for each location: locations get the same number when a truck can get between them on roads
+        and bridge ferries only (see _find_cuts and self.bridge_ferries)."""
+        links = [list(self.neighbors[l]) for l in range(self.n)]
+        for j in self.bridge_ferries:
+            ports = self.ferry_links[j]
+            for p in ports:
+                links[p].extend(q for q in ports if q != p)
+        island = [-1] * self.n
+        count = 0
+        for l in range(self.n):
+            if island[l] < 0:
+                island[l] = count
+                stack = [l]
+                while stack:
+                    u = stack.pop()
+                    for v in links[u]:
+                        if island[v] < 0:
+                            island[v] = count
+                            stack.append(v)
+                count += 1
+        return tuple(island)
 
     def _find_cuts(self):
         """The bridges of the map: a road, or a ferry, whose removal splits the locations it connects into two
@@ -489,9 +532,31 @@ class LogisticsProblem(search.Problem):
            every time a ferry is full, the next actions are its own. Rules 2, 4 and 7 keep this property (they
            remove package actions, rename objects, or reorder whole components).
 
+        10. Corridors. A corridor cell is a location with exactly two roads that is not a port, where no truck and
+           no package starts, and that is no package's destination. While a truck stands in a corridor cell, only
+           its drives are offered. Proof: take an optimal plan from the start, and a corridor: a longest path
+           x1 - ... - xm of corridor cells, with U next to x1 and V next to xm (U and V are not corridor cells; maybe
+           U = V). Of its m + 1 roads (U-x1, ..., xm-V), let e be one that the plan drives along the fewest times,
+           c times; every road of the corridor is driven along at least c times, so the plan has at least (m + 1) * c
+           drives in it. Now put everything that is on U's side of e at U, and everything on V's side at V (trucks,
+           and packages lying there). A drive that does not cross e goes from a place to itself and is deleted; a
+           drive across e becomes a drive through the whole corridor, U, x1, ..., xm, V (or back), m + 1 drives in a
+           row (or nothing, if U = V). A load or unload in the corridor now happens at U or V, where both the truck
+           and the package now are, and every truck carries the same packages as before at every moment; nothing
+           else changes (corridor cells are not ports), nor do the start and the goal (nothing starts in a corridor,
+           and no destination is there). So the plan is still legal, and it has at most (m + 1) * c drives in the
+           corridor: it is optimal too. After doing this for every corridor, every truck that enters a corridor cell
+           drives right through it, with no other action in between. Rule 9's reordering keeps this: it moves only
+           ferry actions, to next to other actions of the same ferry, and no ferry acts while a truck is in a
+           corridor. So do rules 2, 4, 7 and 8: rule 2 never applies while a truck stands in a corridor cell (the
+           truck drove in when rule 2 did not apply, and since then only its drives happened, which do not change
+           that), and the empty sail of rule 8 is moved to just before a boarding, when no truck is in a corridor.
+           Rules 9 and 10 never apply together either: a ferry becomes full by a boarding, which rule 10 does not
+           allow, and rule 9 does not allow a drive into a corridor.
+
         Rules 1, 3, 5 and 6 only remove actions that start no optimal plan. Rules 2, 4, 7 and 8 keep one that does
-        (the reordering of 7 and the renaming of 4 do not change which component an object is in). Rule 9 keeps
-        one optimal plan from the start, which is what A* needs: the heuristic is admissible for the original
+        (the reordering of 7 and the renaming of 4 do not change which component an object is in). Rules 9 and 10
+        keep one optimal plan from the start, which is what A* needs: the heuristic is admissible for the original
         problem, and the pruned search space still contains a plan of the optimal cost.
         """
         trucks, ferries, packages = state[0], state[1], state[2]
@@ -505,6 +570,19 @@ class LogisticsProblem(search.Problem):
             if pos < 0 and trucks[-pos - 1] == goals[k]:
                 new_packages = packages[:k] + (goals[k],) + packages[k + 1:]
                 return [(f"UNLOAD{{{package_ids[k]},{truck_ids[-pos - 1]}}}", make(trucks, ferries, new_packages))]
+
+        # Rule 10: a truck standing in a corridor cell -> only its drives (except into a dead side, rule 5)
+        if self.has_corridors:
+            for i, loc in enumerate(trucks):
+                if loc >= 0 and self.corridor[loc]:
+                    children = []
+                    for target in self.neighbors[loc]:
+                        side = self.dead_side.get((loc, target))
+                        if side is not None and side.isdisjoint(self._busy_locations(trucks, packages)):
+                            continue
+                        new_trucks = trucks[:i] + (target,) + trucks[i + 1:]
+                        children.append((f"DRIVE{{{truck_ids[i]},{loc},{target}}}", make(new_trucks, ferries, packages)))
+                    return children
 
         # One pass over the packages: what each truck carries, and which packages lie where.
         load = [0] * len(trucks)                # total weight inside each truck
@@ -671,24 +749,28 @@ class LogisticsProblem(search.Problem):
                   can be summed over the packages.
 
         movement: the movement actions of different components are different actions, so we bound each
-        component separately and add. In a component, the larger of two lower bounds:
+        component separately and add. In a component, the largest of these lower bounds:
           1. _movement_bound with the full metric (see there).
           2. Split the movement actions into disjoint groups: the drives across each road bridge, the actions
              (BOARD, SAIL, DISEMBARK) of each ferry that is a bridge, and all the rest. _cuts_bound bounds each
-             bridge group, and _movement_bound with the "rest" metric (where the bridges are free) bounds the
-             rest. No action is in two groups, so the sum is a lower bound. _cuts_bound also gives a lower bound
-             on the extra handling of packages that must change trucks (beyond the handling counted above), which
-             can be added here: those are LOAD and UNLOAD actions, counted nowhere else.
+             bridge group. The rest gets the larger of _movement_bound with the "rest" metric (where the bridges
+             are free) and _island_bound (which counts only actions of the crossing ferries, and those are not
+             bridges, so they belong to the rest). No action is in two groups, so the sum is a lower bound.
+             _cuts_bound also gives a lower bound on the extra handling of packages that must change trucks
+             (beyond the handling counted above), which can be added here: those are LOAD and UNLOAD actions,
+             counted nowhere else.
+          3. If the map has no bridges: _island_bound alone (it counts only some of the movement actions).
 
-        Each of the two is a lower bound by itself, so leaving one out only makes the value smaller, never
-        too big. When the map has bridges, the first FULL_CHECKS states compute both; if the first one was the
+        Each of these is a lower bound by itself, so leaving one out only makes the value smaller, never
+        too big. When the map has bridges, the first FULL_CHECKS states compute both 1 and 2; if 1 was the
         larger in at most 5% of them, it is not computed any more, to save time.
 
         The value depends only on where things are and on their classes, never on their names, so states that
         are equal as States (see there) get the same value.
 
         Speed: the value of each state is computed once and kept, with its parts (see _evaluate). A child made by
-        sailing an empty ferry gets its parts from its parent (see _after_empty_sail).
+        sailing an empty ferry reuses the parts of its parent's value that such a sail cannot change, and computes
+        again the ones that depend on where that ferry is docked (see _after_empty_sail).
         """
         state = node.state[:3]                  # the plain (trucks, ferries, packages): quick to hash
         entry = self._h_cache.get(state)        # the same state is often generated many times
@@ -710,7 +792,10 @@ class LogisticsProblem(search.Problem):
         arrivals = self._extra_arrivals(state)
         if not self.cuts:
             full = self._movement_bound(state, self.full, arrivals)
-            return handling + sum(full), handling, full, None
+            if not self.crossing_ferries:
+                return handling + sum(full), handling, full, None
+            islands = self._island_bound(state)
+            return handling + sum(max(f, i) for f, i in zip(full, islands)), handling, full, None
         rest = self._movement_bound(state, self.rest, arrivals) if self.rest else [0] * self.num_components
         full = None
         if self._full_checks < FULL_CHECKS or self._full_wins * 20 > FULL_CHECKS:
@@ -718,12 +803,14 @@ class LogisticsProblem(search.Problem):
         return self._combine(state, handling, full, rest, count=True), handling, full, rest
 
     def _combine(self, state, handling, full, rest, count=False):
-        """h_astar from its parts: handling + the sum over the components of max(full, cuts + rest + transfers)."""
+        """h_astar from its parts: handling + the sum over the components of
+        max(full, cuts + max(rest, islands) + transfers)."""
         cuts, transfers = self._cuts_bound(state)
+        islands = self._island_bound(state) if self.crossing_ferries else None
         movement = 0
         wins = False
         for c in range(self.num_components):
-            split = cuts[c] + rest[c] + transfers[c]
+            split = cuts[c] + (max(rest[c], islands[c]) if islands else rest[c]) + transfers[c]
             if full is not None and full[c] > split:
                 split = full[c]
                 wins = True
@@ -737,8 +824,9 @@ class LogisticsProblem(search.Problem):
         """If node's state came from its parent by sailing a ferry with no truck aboard, returns its h_astar entry
         (see _evaluate) built from the parent's entry, else None. Such a sail moves no truck and no package, so
         handling, _extra_arrivals and _movement_bound are all the same as the parent's (the metrics ignore where
-        the ferries are, and only the trucks aboard a ferry depend on where it is docked). The cuts can change
-        only if this ferry is itself a bridge (its side matters there); otherwise the whole value is the same."""
+        the ferries are, and only the trucks aboard a ferry depend on where it is docked). Where this ferry is docked
+        matters only to _cuts_bound if it is a bridge (its side), and to _island_bound if it is a crossing ferry (the
+        empty sails it counts); then those are computed again, otherwise the whole value is the same."""
         action = node.action
         if action is None or not action.startswith("SAIL"):
             return None
@@ -749,8 +837,11 @@ class LogisticsProblem(search.Problem):
         if parent is None:
             return None
         h, handling, full, rest = parent
-        if handling == 0 or j not in self.bridge_ferries:
+        if handling == 0 or (j not in self.bridge_ferries and j not in self.crossing_ferries):
             return parent
+        if not self.cuts:                       # then h = handling + max(full, islands), see _evaluate
+            islands = self._island_bound(state)
+            return handling + sum(max(f, i) for f, i in zip(full, islands)), handling, full, None
         return self._combine(state, handling, full, rest), handling, full, rest
 
     # ------------------------------------------------------------------------------------------------
@@ -1072,6 +1163,68 @@ class LogisticsProblem(search.Problem):
         else:
             sails = 2 * b - 1 if b > a else 2 * a
         return crossings + max(0, crossings - aboard[j]) + SAIL_COST * sails
+
+    def _island_bound(self, state):
+        """For each component, a lower bound on the cost of the actions of the crossing ferries (see __init__).
+
+        A truck gets from one island to another only on a crossing ferry: it BOARDs it at a port of one island, the
+        ferry SAILs, and the truck DISEMBARKs at a port of another island. So an undelivered package that is not on
+        the island of its destination must still be inside a truck that DISEMBARKs from a crossing ferry onto that
+        island; that truck BOARDed on another island, so before that the ferry SAILs with it aboard; and the
+        package must also be inside a truck that BOARDs a crossing ferry on its own island (to leave it), unless it
+        is inside a truck aboard a crossing ferry now. A package inside a truck aboard a crossing ferry that is docked
+        at its destination's island still needs the DISEMBARK, but maybe nothing else.
+        Each of these actions moves one truck, which carries at most max_truck. So, for each island, there are at
+        least ceil(weight / max_truck) DISEMBARKs onto it, BOARDs on it, and crossings onto it, where the weight is
+        that of the packages that need such an action there. Each crossing has its own truck on a SAIL to that
+        island, and one SAIL carries at most kmax trucks (the largest capacity of a crossing ferry in the component)
+        and ends at one island: so at least ceil(crossings / kmax) SAILs to each island.
+        Empty sails: if some package must BOARD a crossing ferry on an island where no crossing ferry is docked now,
+        a crossing ferry must first SAIL to that island. If no crossing onto that island is counted, this SAIL is
+        one more (it ends at an island that no other counted SAIL ends at).
+        """
+        trucks, ferries, packages = state[0], state[1], state[2]
+        island, goals, weights = self.island, self.goals, self.weights
+        onto, leave, cross = {}, {}, {}         # island -> weight that needs a DISEMBARK onto / BOARD on / crossing
+        for k, pos in enumerate(packages):
+            goal = goals[k]
+            if pos == goal:
+                continue
+            target = island[goal]
+            w = weights[k]
+            sailing = False                     # inside a truck aboard a crossing ferry
+            if pos >= 0:
+                here = island[pos]
+            else:
+                loc = trucks[-pos - 1]
+                if loc >= 0:
+                    here = island[loc]
+                else:
+                    j = -loc - 1
+                    here = island[ferries[j]]
+                    sailing = j in self.crossing_ferries
+            if sailing:
+                onto[target] = onto.get(target, 0) + w
+                if here != target:
+                    cross[target] = cross.get(target, 0) + w
+            elif here != target:
+                leave[here] = leave.get(here, 0) + w
+                onto[target] = onto.get(target, 0) + w
+                cross[target] = cross.get(target, 0) + w
+        biggest = self.max_truck
+        result = [0] * self.num_components
+        for table in (onto, leave):
+            for i, w in table.items():
+                result[self.island_component[i]] += -(-w // biggest)
+        for i, w in cross.items():
+            c = self.island_component[i]
+            if self.crossing_kmax[c]:               # (no crossing ferry there: the package can never get there)
+                result[c] += SAIL_COST * -(-(-(-w // biggest)) // self.crossing_kmax[c])
+        docked = {island[ferries[j]] for j in self.crossing_ferries}
+        for i in leave:
+            if i not in cross and i not in docked:  # a crossing ferry must sail to this island first
+                result[self.island_component[i]] += SAIL_COST
+        return result
 
     def _one_way(self, w, caps):
         """min over j of: j + 2 * ceil((w - (the j biggest capacities together)) / max_truck)."""
