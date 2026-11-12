@@ -1,7 +1,26 @@
 """
-Use of AI: Claude (Anthropic, via Claude Code, model Claude Opus 5.5) was used while working on this
-exercise: explaining the assignment, suggesting the state representation and writing parts of the code.
-(To be completed before submission.)
+Use of AI
+
+LLM used: Claude by Anthropic (model Claude Opus 5.5), through Claude Code, an AI coding assistant in VS Code.
+
+How it was used:
+* Explanations: it explained the assignment, how A* applies to it, and how the starter code works.
+* Writing code: it proposed the state representation and wrote all of the code in this file beyond the given
+  starter code (path_cost, create_logistics_problem and the empty stubs): the constructor (precomputation on the
+  map only), successor() with its pruning rules, goal_test(), and the heuristic h_astar() with its lower bounds.
+* Ideas and proofs: it designed the lower bounds of the heuristic and the pruning rules, and wrote the
+  admissibility and optimality arguments in the docstrings. Some directions were from an independent Claude Opus 5.5 that ran on the web app.
+  The model got continuous updates on the vs code claude progress and gave directions and ideas for optimization (for example caching,
+  symmetry breaking, cost partitioning, compressing chains of roads, and counting empty ferry sails) it turned
+  them into code and proofs, or showed why they did not apply. I fed the web claude with the updates from vscode-claude manually.
+* Testing: it wrote separate test scripts, which are not submitted. The main one computes the true optimal cost
+  of every reachable state of thousands of small random problems, and checks that the heuristic never
+  overestimates it and that the pruning keeps an optimal plan. Others check that every action is legal under
+  ex1_check.World, and measure time. It also ran ex1_check.py on every change.
+
+My part: I used Claude opus 5.5 on the web to directe the work step by step (feeding updates manually to claude web and feeding resopnses back to vscode-claude), chose what to try and what to keep, set the rules for every change
+(it needs a proof, it must pass the exhaustive test and ex1_check.py, and a change with no measurable gain is
+reverted), and reviewed the explanations and the results.
 """
 import heapq
 import math
