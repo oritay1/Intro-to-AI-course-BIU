@@ -37,7 +37,7 @@ FULL_CHECKS = 3000      # see LogisticsProblem.h_astar
 
 
 class State(tuple):
-    """A state (trucks, ferries, packages) whose equality ignores the names of interchangeable objects.
+    """A state (trucks, ferries, packages, flag) whose equality ignores the names of interchangeable objects.
     Used only when the problem has interchangeable objects (see LogisticsProblem._canonical_key).
 
     Two States are equal when their canonical keys are equal, that is, when one becomes the other by swapping the
@@ -45,24 +45,24 @@ class State(tuple):
     same optimal cost, so the search needs to visit only one of them. The trucks, ferries and packages themselves
     keep their real names, so the actions written on the way are always the real ones.
 
-    Item 3 is a small list [key, hash, problem]: the key is computed only when it is first needed (most generated
+    Item 3 is the flag of rules 11 and 12 (see LogisticsProblem.successor). Item 4 is a small list [key, hash, problem]: the key is computed only when it is first needed (most generated
     states are never compared with another one), and then kept.
     """
     __slots__ = ()
 
-    def __new__(cls, trucks, ferries, packages, problem):
-        return tuple.__new__(cls, (trucks, ferries, packages, [None, None, problem]))
+    def __new__(cls, trucks, ferries, packages, flag, problem):
+        return tuple.__new__(cls, (trucks, ferries, packages, flag, [None, None, problem]))
 
     def key(self):
-        lazy = self[3]
+        lazy = self[4]
         if lazy[0] is None:
-            lazy[0] = lazy[2]._canonical_key(self[0], self[1], self[2])
+            lazy[0] = lazy[2]._canonical_key(self[0], self[1], self[2], self[3])
             lazy[1] = hash(lazy[0])
             lazy[2] = None
         return lazy[0]
 
     def __hash__(self):
-        lazy = self[3]
+        lazy = self[4]
         if lazy[1] is None:
             self.key()
         return lazy[1]
@@ -125,9 +125,11 @@ class LogisticsProblem(search.Problem):
         state[1] = ferries, ferries[j]  = p        the port where ferry j is docked
         state[2] = packages, packages[k] = l       if package k is lying at location l    (l >= 0)
                                          = -(i + 1) if package k is inside truck i        (negative)
+        state[3] = flag,    -1, or j >= 0 (ferry j is hot), or -2 - i (truck i is committed): see successor,
+                            rules 11 and 12. The heuristic ignores it.
 
     If the problem has interchangeable objects, the state is a State (see there), whose equality ignores the
-    names of interchangeable objects; otherwise it is a plain tuple of the three.
+    names of interchangeable objects; otherwise it is a plain tuple of the four.
 
     Only things that change are in the state. Everything that never changes (roads, capacities,
     weights, destinations, distances) is kept on self and computed once, here in the constructor.
@@ -446,20 +448,22 @@ class LogisticsProblem(search.Problem):
     # ------------------------------------------------------------------------------------------------
 
     @staticmethod
-    def _make_plain(trucks, ferries, packages):
-        return trucks, ferries, packages
+    def _make_plain(trucks, ferries, packages, flag=-1):
+        return trucks, ferries, packages, flag
 
-    def _make_symmetric(self, trucks, ferries, packages):
-        return State(trucks, ferries, packages, self)
+    def _make_symmetric(self, trucks, ferries, packages, flag=-1):
+        return State(trucks, ferries, packages, flag, self)
 
-    def _canonical_key(self, trucks, ferries, packages):
+    def _canonical_key(self, trucks, ferries, packages, flag=-1):
         """Describes the state without the names of the objects, only their classes:
             the standing trucks: (location, truck class, classes of the packages inside), sorted;
             the ferries: (ferry class, port, the trucks aboard as (truck class, classes of the packages inside)), sorted;
-            the lying packages: (package class, location), sorted.
+            the lying packages: (package class, location), sorted;
+            the flag (rules 11 and 12): the description of the hot ferry or of the committed truck, or None.
         Two states have the same key exactly when swapping the names of objects of the same class turns one into
         the other (match the standing trucks, the ferries, the trucks aboard each ferry and the lying packages by
-        their descriptions, and the packages inside each truck by class)."""
+        their descriptions, and the packages inside each truck by class). The flag is described the same way, so
+        it names the same object after the swap."""
         contents = [[] for _ in trucks]
         lying = []
         package_class = self.package_class
@@ -478,7 +482,14 @@ class LogisticsProblem(search.Problem):
                 aboard[-pos - 1].append(description)
         ferry_descriptions = sorted((self.ferry_class[j], port, tuple(sorted(aboard[j])))
                                     for j, port in enumerate(ferries))
-        return tuple(sorted(standing)), tuple(ferry_descriptions), tuple(sorted(lying))
+        if flag >= 0:
+            mark = (1, self.ferry_class[flag], ferries[flag], tuple(sorted(aboard[flag])))
+        elif flag <= -2:
+            i = -2 - flag
+            mark = (2, trucks[i], self.truck_class[i], tuple(sorted(contents[i])))
+        else:
+            mark = None
+        return tuple(sorted(standing)), tuple(ferry_descriptions), tuple(sorted(lying)), mark
 
     # ------------------------------------------------------------------------------------------------
     # Search interface
@@ -573,15 +584,72 @@ class LogisticsProblem(search.Problem):
            Rules 9 and 10 never apply together either: a ferry becomes full by a boarding, which rule 10 does not
            allow, and rule 9 does not allow a drive into a corridor.
 
+        Rules 11-13 use a flag, the fourth item of every state: -1 (none), j >= 0 (ferry j is "hot"), or -2 - i
+        (truck i is "committed"). The flag records something about the action that led to the state, so states that
+        differ only in the flag are different states for the search; h_astar ignores it (see the end).
+
+        11. Hot ferry. After a BOARD onto ferry f or a SAIL of f, the flag is f, and only f's actions are offered:
+           BOARD onto f, SAIL of f, DISEMBARK from f.
+        12. Committed truck. After a DRIVE of truck T into a location that no ferry serves, the flag is T, and only
+           T's actions are offered (DRIVE, LOAD, UNLOAD), or those of a truck interchangeable with T by rule 4.
+        13. An empty ferry does not sail to a port where an interchangeable empty ferry is docked.
+
+        Proof of 11-13. (a) Commuting. An action depends only on its objects (its truck, ferry, package) and changes
+        only them: a truck's load changes only by its own LOAD and UNLOAD, a ferry's number of trucks only by BOARDs
+        onto it and DISEMBARKs from it, and a truck aboard a ferry can do nothing but DISEMBARK from it. So two
+        adjacent actions with no common object can be swapped: both stay legal and the state after both is the same.
+        So can two adjacent BOARDs onto the same ferry (the number aboard after both is the same).
+        (b) Postponing. In an optimal plan, after a BOARD onto f or a SAIL of f there is another action of f (if not,
+        delete the last one: the plan gets cheaper), and after a DRIVE of T another action of T. Such an action can
+        be postponed to just before the next action of its object (f, or T): the actions it jumps over have no common
+        object with it (a truck that just boarded can act again only by a DISEMBARK, which is an action of f; the
+        trucks aboard a sailing ferry cannot act at all), so by (a) the plan stays legal and costs the same.
+        (c) The tidy plan. Go over the plan from the last action to the first, and postpone every BOARD, every SAIL,
+        and every DRIVE into a location no ferry serves, as in (b). The suffix already handled stays tidy: let Y be the
+        action just before the place where an action of object o is put, and X the action just after it (the next
+        action of o). If Y is a BOARD or SAIL of a ferry g, X is an action of g, and X is an action of o, so g = o; but
+        then Y is an action of o between the moved action and X, which is not possible. If Y is a DRIVE of a truck T'
+        into a location no ferry serves, X is an action of T' (DRIVE, LOAD or UNLOAD, since there is no port there):
+        then o = T' (only drives of T' are postponed to before an action of T'), and again Y would be an action of o
+        before X. A postponed drive may land just before another drive of the same truck; that only makes its drives
+        contiguous. So in the result every BOARD and SAIL of f is followed at once by an action of f (rule 11), and
+        every drive into a location no ferry serves at once by an action of its truck (rule 12).
+        Why not at ports: two trucks that drive to the same port and board one ferry together, or a truck that
+        drives to a port to meet a ferry that brings another truck, need both a DRIVE and a BOARD or SAIL of the
+        ferry to be just before the same BOARD, which is not possible. Away from ports, the next action of the truck
+        is a DRIVE, LOAD or UNLOAD, and no postponed action of another object wants to be just before it.
+        (d) Rule 13. Say an empty SAIL of f to q, where an interchangeable empty ferry g is docked, stays in the tidy
+        plan. Right after it f and g are interchangeable, so swap their names in the rest of the plan; then postpone
+        the SAIL of f to just before the next action of f (as in (b)). If that is another empty SAIL of f, the two
+        become one (or none), and the plan got cheaper, which is not possible; if f has no next action, deleting the
+        SAIL makes the plan cheaper, also not possible; otherwise the SAIL moved later. The plan is finite, so this
+        ends, with no such sail. So rule 13 removes no action of the tidy plan. (Without rule 13 such a sail would
+        lead to a state where rule 4 offers only g and rule 11 only f: a state with no action, which is harmless,
+        since no tidy plan passes through it, but a waste of time.)
+        (e) The other rules. Start from the plan that the proofs of rules 1-10 give and make it tidy. A moved action
+        is put just before the next action of its own object, so: actions move only inside the block of their
+        component (rule 7); a moved action is never put just before an UNLOAD of another truck, so the unload of rule 2
+        still comes at once; nothing is put inside a drive through a corridor (all actions there are drives of the
+        truck in the corridor, so only its own drives can be put there, and corridor cells are not ports), so rule 10
+        still holds; the empty sail of rule 8 is already just before its boarding and stays there, with the truck
+        standing at the port; and rule 9 follows from rule 11 (a ferry becomes full by a BOARD, after which only its
+        actions come until it is not full). Rules 1, 3, 5 and 6 remove only actions that are in no optimal plan.
+        Last, rename interchangeable objects as in rule 4; renaming keeps all of the above, and rule 12 accepts a truck
+        interchangeable with the committed one.
+
         Rules 1, 3, 5 and 6 only remove actions that start no optimal plan. Rules 2, 4, 7 and 8 keep one that does
-        (the reordering of 7 and the renaming of 4 do not change which component an object is in). Rules 9 and 10
-        keep one optimal plan from the start, which is what A* needs: the heuristic is admissible for the original
-        problem, and the pruned search space still contains a plan of the optimal cost.
+        (the reordering of 7 and the renaming of 4 do not change which component an object is in). Rules 9-13
+        keep one optimal plan from the start, which is what A* needs: the pruned search space still contains a plan
+        of the optimal cost, and the heuristic stays admissible, because it ignores the flag and the flag only removes
+        actions: h(s, flag) = h(s) <= h*(s) <= h*(s, flag).
         """
-        trucks, ferries, packages = state[0], state[1], state[2]
+        trucks, ferries, packages, flag = state[0], state[1], state[2], state[3]
         goals = self.goals
         truck_ids, package_ids, ferry_ids = self.truck_ids, self.package_ids, self.ferry_ids
         make = self._make
+        ports = self.ports
+        hot = flag if flag >= 0 else -1                 # rule 11: only this ferry's actions
+        commit = -2 - flag if flag <= -2 else -1        # rule 12: only this truck's actions
 
         # Rule 2: a package inside a truck standing at the package's destination -> unload it, nothing else.
         # (trucks[i] == goal >= 0 also means that the truck is standing, not aboard a ferry.)
@@ -600,7 +668,8 @@ class LogisticsProblem(search.Problem):
                         if side is not None and side.isdisjoint(self._busy_locations(trucks, packages)):
                             continue
                         new_trucks = trucks[:i] + (target,) + trucks[i + 1:]
-                        children.append((f"DRIVE{{{truck_ids[i]},{loc},{target}}}", make(new_trucks, ferries, packages)))
+                        children.append((f"DRIVE{{{truck_ids[i]},{loc},{target}}}",
+                                         make(new_trucks, ferries, packages, -1 if target in ports else -2 - i)))
                     return children
 
         # One pass over the packages: what each truck carries, and which packages lie where.
@@ -666,12 +735,19 @@ class LogisticsProblem(search.Problem):
                     if target != ferries[full]:
                         new_ferries = ferries[:full] + (target,) + ferries[full + 1:]
                         children.append((f"SAIL{{{ferry_ids[full]},{ferries[full]},{target}}}",
-                                         make(trucks, new_ferries, packages)))
+                                         make(trucks, new_ferries, packages, full)))
             return children
 
+        if commit >= 0:                         # rule 12: truck commit, or one interchangeable with it (rule 4)
+            twin_key = (self.truck_capacity[commit], trucks[commit]) if not contents[commit] else None
         for i, loc in enumerate(trucks):
             t = truck_ids[i]
             if component[loc if loc >= 0 else ferries[-loc - 1]] != active:     # rule 7
+                continue
+            if commit >= 0 and i != commit and (twin_key is None or contents[i]
+                                                or (self.truck_capacity[i], loc) != twin_key):
+                continue
+            if hot >= 0 and loc != -hot - 1 and loc != ferries[hot]:           # rule 11
                 continue
 
             # Rule 4 for trucks: of interchangeable empty trucks, only the first one acts
@@ -687,6 +763,14 @@ class LogisticsProblem(search.Problem):
                 children.append((f"DISEMBARK{{{t},{ferry_ids[j]}}}", make(new_trucks, ferries, packages)))
                 continue
 
+            # BOARD every ferry docked here that has room (rule 11: only the hot ferry, if there is one)
+            for j, port in enumerate(ferries):
+                if port == loc and ferry_acts[j] and aboard[j] < self.ferry_capacity[j] and (hot < 0 or j == hot):
+                    new_trucks = trucks[:i] + (-j - 1,) + trucks[i + 1:]
+                    children.append((f"BOARD{{{t},{ferry_ids[j]}}}", make(new_trucks, ferries, packages, j)))
+            if hot >= 0:                        # rule 11: a truck at the hot ferry's port may only board it
+                continue
+
             # DRIVE along every road from here, except into a dead side (rule 5)
             for target in self.neighbors[loc]:
                 side = self.dead_side.get((loc, target))
@@ -696,7 +780,8 @@ class LogisticsProblem(search.Problem):
                     if side.isdisjoint(busy):
                         continue
                 new_trucks = trucks[:i] + (target,) + trucks[i + 1:]
-                children.append((f"DRIVE{{{t},{loc},{target}}}", make(new_trucks, ferries, packages)))
+                children.append((f"DRIVE{{{t},{loc},{target}}}",
+                                 make(new_trucks, ferries, packages, -1 if target in ports else -2 - i)))
 
             # LOAD every package lying here that still fits (one of each interchangeable group, rule 4)
             free = self.truck_capacity[i] - load[i]
@@ -718,24 +803,24 @@ class LogisticsProblem(search.Problem):
                 new_packages = packages[:k] + (loc,) + packages[k + 1:]
                 children.append((f"UNLOAD{{{package_ids[k]},{t}}}", make(trucks, ferries, new_packages)))
 
-            # BOARD every ferry docked here that has room
-            for j, port in enumerate(ferries):
-                if port == loc and ferry_acts[j] and aboard[j] < self.ferry_capacity[j]:
-                    new_trucks = trucks[:i] + (-j - 1,) + trucks[i + 1:]
-                    children.append((f"BOARD{{{t},{ferry_ids[j]}}}", make(new_trucks, ferries, packages)))
 
         # SAIL every ferry to every other port it serves (the trucks aboard move with it automatically,
         # because a truck aboard is written as the ferry, not as a location). Rule 8: an empty ferry sails only
         # to a port where some truck is standing.
+        if commit >= 0:                         # rule 12: no sails while a truck is committed
+            return children
         standing = {pos for pos in trucks if pos >= 0}
         for j, port in enumerate(ferries):
-            if not ferry_acts[j]:
+            if not ferry_acts[j] or (hot >= 0 and j != hot):
                 continue
             f = ferry_ids[j]
+            if aboard[j] == 0:                  # rule 13: not to a port where an interchangeable empty ferry is
+                twins = {ferries[g] for g in range(len(ferries))
+                         if g != j and aboard[g] == 0 and self.ferry_class[g] == self.ferry_class[j]}
             for target in self.ferry_ports[j]:
-                if target != port and (aboard[j] > 0 or target in standing):
+                if target != port and (aboard[j] > 0 or (target in standing and target not in twins)):
                     new_ferries = ferries[:j] + (target,) + ferries[j + 1:]
-                    children.append((f"SAIL{{{f},{port},{target}}}", make(trucks, new_ferries, packages)))
+                    children.append((f"SAIL{{{f},{port},{target}}}", make(trucks, new_ferries, packages, j)))
 
         return children
 
@@ -791,7 +876,7 @@ class LogisticsProblem(search.Problem):
         sailing an empty ferry reuses the parts of its parent's value that such a sail cannot change, and computes
         again the ones that depend on where that ferry is docked (see _after_empty_sail).
         """
-        state = node.state[:3]                  # the plain (trucks, ferries, packages): quick to hash
+        state = node.state[:3]                  # (trucks, ferries, packages) without the flag, which h ignores
         entry = self._h_cache.get(state)        # the same state is often generated many times
         if entry is None:
             entry = self._after_empty_sail(node, state) or self._evaluate(state)
