@@ -375,8 +375,9 @@ class Table:
 
     def add_policy(self):
         """Solve again and store the policy, for a table that was built only for its value."""
-        self.keep_policy = True
-        self._solve()
+        if not self.keep_policy:
+            self.keep_policy = True
+            self._solve()
         return self
 
     def _outcomes(self, state, action):
