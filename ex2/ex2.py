@@ -193,6 +193,8 @@ class Plan:
     With a queue, an order of the trucks, only the first living truck that has something to do acts: the next ones wait
     where they are, and rescue what it leaves behind if it dies.
     With collect=True, a truck delivers only when there is no package of the current group that it can still take.
+    With relay=True (and a queue and hubs), the packages are first gathered in the hub, each by the living truck that is
+    nearest to it, and only then the first truck of the queue takes them on. The others wait in the hub.
     With groups, an ordered partition of the packages: only packages of the current group are loaded or rescued. The
     current group is the first one with a package that is not delivered yet, so it follows from the state.
     The rest is left out, which can lower the value of the table but cannot make it wrong.
@@ -200,7 +202,8 @@ class Plan:
     DEATH_WEIGHT = 15           # the steps that a death is worth when routes are compared
 
     def __init__(self, model, trucks=None, packages=None, ferries=None, reduced=True, groups=None,
-                 fill=False, hubs=(), queue=(), collect=False):
+                 fill=False, hubs=(), queue=(), collect=False, relay=False):
+        self.relay = relay
         self.queue, self.collect = tuple(queue), collect
         self.model, self.reduced, self.groups, self.fill, self.hubs = model, reduced, groups, fill, frozenset(hubs)
         self.trucks = frozenset(range(len(model.truck_ids)) if trucks is None else trucks)
@@ -211,6 +214,8 @@ class Plan:
                 self._drop_useless_ferries()
             self._measure()
             self.order, self._moves = sorted(self.trucks), {}
+            if relay:
+                self._find_gates()
             self.rest = set(model.initial[0]) | set(model.initial[2]) | set(model.goal) | self.hubs
 
     def current(self, packages):
@@ -362,6 +367,10 @@ class Plan:
                         break
                     movers.append(i)
         current, kept = self.current(packages), []
+        if self.relay:
+            kept = self._gather(state, inside, current)
+            if kept:
+                return kept
         for i in movers:
             here, dist = trucks[i], self.dist[i]
             room = model.capacity[i] - sum([weight[k] for k in inside[i]])
@@ -400,7 +409,7 @@ class Plan:
                 elif not {goal[k] for k in inside[i]}.isdisjoint([goal[action[1]] for action in loads]):
                     moves = [action for action in moves if action[0] == "SAIL"]
             kept += loads
-            if hub and any([trucks[q] == here for q in self.order if q != i]):
+            if hub and not self.relay and any([trucks[q] == here for q in self.order if q != i]):
                 kept += [("UNLOAD", k, i) for k in inside[i]]
             kept += moves
             if self.queue:
@@ -408,6 +417,58 @@ class Plan:
         if len(movers) > 1:
             kept = list(dict.fromkeys(kept))                    # two trucks may want the same ferry
         return kept
+
+    def _find_gates(self):
+        """gate[i]: the hub of truck i. before[i][g]: the places from which its cheapest route to g passes there."""
+        self.gate, self.before = {}, {}
+        for i in self.order:
+            dist, start = self.dist[i], self.model.initial[0][i]
+            self.gate[i] = next((l for l in sorted(self.hubs) if dist[l][start] < INFINITY), -1)
+            hub = self.gate[i]
+            self.before[i] = {g: {l for l in range(self.model.n) if hub >= 0 and l != hub and g != hub
+                                  and dist[hub][l] + dist[g][hub] <= dist[g][l] + 1e-9 < INFINITY}
+                              for g in set(self.model.goal)}
+
+    def _gather(self, state, inside, current):
+        """The choices while a package is still on its way to the hub, or lies in a truck there that is not the first.
+        An empty list means that everything is there."""
+        model = self.model
+        trucks, ferries, packages = state
+        n, goal, weight = model.n, model.goal, model.weight
+        alive = [i for i in self.queue if trucks[i] >= 0 and self.gate[i] >= 0]
+        first, best = {}, None
+        for i in alive:
+            here, hub, before = trucks[i], self.gate[i], self.before[i]
+            if here == hub:
+                if hub not in first:
+                    first[hub] = i
+                elif inside[i]:                                 # hand over to the first truck in the hub
+                    return [("UNLOAD", k, i) for k in inside[i][:1]]
+            room = model.capacity[i] - sum([weight[k] for k in inside[i]])
+            for k in current:
+                place, owner = packages[k], -1
+                if place < 0 or weight[k] > room:
+                    continue
+                if place >= n:
+                    owner = place - n
+                    place = -1 - trucks[owner]
+                if place >= 0 and place in before[goal[k]]:
+                    far = self.dist[i][place][here] if here < n else 0.0
+                    rank = (here == hub, far, i, k)             # a truck in the hub goes out only if no other can
+                    if best is None or rank < best[0]:
+                        best = rank, i, place, ("LOAD", k, i) if owner < 0 else ("RESCUE", k, owner, i)
+            places = (here,) if here < n else model.ferry_ports[here - n]
+            if inside[i] and all([l in before[goal[k]] for k in inside[i] for l in places]):
+                rank = (False, 0.0 if here >= n else 0.5, i, -1)                  # it brings its load to the hub
+                if best is None or rank < best[0]:
+                    best = rank, i, hub, None
+        if best is None:
+            return []
+        _, i, place, load = best
+        if place == trucks[i] and load is not None:
+            return [load]
+        moves = self._find_moves(i, trucks[i], ferries, (place,))
+        return [action for action in moves if action[0] != "BOARD" or trucks.count(n + action[2]) < model.ferry_capacity[action[2]]]
 
     def _find_moves(self, i, here, ferries, places):
         """The moves of truck i (DRIVE, BOARD, DISEMBARK, SAIL) that are on a cheapest route to one of the places."""
@@ -670,7 +731,7 @@ class Controller:
     MOST_GAIN = 1.2             # the largest factor that a change is expected to add to the value
     RELAX_SHARE = 0.15          # of the rest, for the last step of _search_plans
     GROWTH = {("size", False): 3, ("size", True): 3, ("truck", False): 25, ("truck", True): 13, ("hubs", False): 4,
-              ("hubs", True): 12}      # see _search_plans
+              ("hubs", True): 12, ("relay", True): 1}      # see _search_plans
     STATE_BYTES, MAX_BYTES = 600, 3e8
 
     def _choose_table(self):
@@ -717,7 +778,7 @@ class Controller:
                 self._budget -= self._work(best)
                 best.drop()
             plan = Plan(model, i_set, k_set, reduced=reduced, fill=fill, hubs=hubs_of(i_set, k_set) if hubs else (),
-                        queue=queue, collect=collect)
+                        queue=queue, collect=collect, relay=bool(queue and hubs))
             if size:
                 plan.groups = plan.make_groups(size)
             table = Table(plan, horizon, cap, keep_policy=False)
@@ -771,7 +832,7 @@ class Controller:
 
     def _search_plans(self, attempt, hubs_of, ranked, carried, able):
         """Best first search over the plans that handle every package. A plan here is (team, queue, size of the groups,
-        hubs, collect, fill). It starts from small ones and changes one thing at a time. A change is expected to multiply
+        hubs, collect, fill), and a queue with hubs is a relay. It starts from small ones and changes one thing at a time. A change is expected to multiply
         the states by what the same kind of change did the last time (GROWTH at first), and the value by what it did
         lately (gain). The plan with the largest expected value is tried first. The search
         runs in rounds: a plan that is over the limit of one round waits for the next one, where the limit is larger."""
@@ -824,6 +885,8 @@ class Controller:
                     changes += [("truck", 1, (new, queue, size, hubs, collect, fill)) for new in teams]
             if not hubs and len(team) > 1 and hubs_of(team, carried):
                 changes.append(("hubs", 1, (team, False, size, True, False, fill)))
+            if not hubs and queue and len(team) > 1 and hubs_of(team, carried):
+                changes.append(("relay", 1, (team, True, size, True, collect, fill)))
             for name, times, new in changes:
                 kind = name, queue
                 push(value * min(max(gain.get(kind, 1.0), 1.0), self.MOST_GAIN), (kind, times, value, states), new)
