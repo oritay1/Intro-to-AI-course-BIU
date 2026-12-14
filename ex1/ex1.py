@@ -29,7 +29,7 @@ import ex1_check
 import search
 import utils
 
-id = ["No numbers - I'm special!"]
+id = ["i deleted it so it wont show on github"]
 
 INF = float("inf")
 SAIL_COST = 3

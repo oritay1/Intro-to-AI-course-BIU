@@ -221,3 +221,4 @@ __marimo__/
 
 # my files
 .DS_Store
+ex[0-9]*_[0-9]*.py
