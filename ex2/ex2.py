@@ -1,5 +1,11 @@
 """Assignment 2: a controller for the stochastic Island Logistics domain (work in progress)."""
-import random
+import heapq
+import itertools
+import time
+
+START = time.monotonic()        # the time limit of a run includes the import of this file
+
+import numpy as np
 
 id = ["No numbers - I'm special!"]
 
@@ -165,6 +171,288 @@ class Model:
         return max(0, steps_left - (RESET_STEPS if action[0] == "RESET" else 1))
 
 
+class Plan:
+    """Which trucks, ferries and packages a table may use, and which of their legal actions.
+
+    choices(state) is B(s) without RESET: always a subset of the legal actions, and a function of the state alone.
+    With reduced=False it is every legal action of the chosen trucks, ferries and packages. With reduced=True:
+      * a package is unloaded only at its destination, and at once;
+      * one truck works at a time: while a truck is loaded, aboard a ferry or between places, only it acts;
+      * a truck moves only along a cheapest route to a place where it has something to do;
+      * a ferry sails only with a truck aboard towards such a place, or empty to a truck that waits to board it.
+    The rest is left out, which can lower the value of the table but cannot make it wrong.
+    """
+    DEATH_WEIGHT = 15           # the steps that a death is worth when routes are compared
+
+    def __init__(self, model, trucks=None, packages=None, ferries=None, reduced=True):
+        self.model, self.reduced = model, reduced
+        self.trucks = frozenset(range(len(model.truck_ids)) if trucks is None else trucks)
+        self.packages = frozenset(range(len(model.package_ids)) if packages is None else packages)
+        self.ferries = frozenset(range(len(model.ferry_ids)) if ferries is None else ferries)
+        if reduced:
+            if ferries is None:
+                self._drop_useless_ferries()
+            self._measure()
+            self.rest = set(model.initial[0]) | set(model.initial[2]) | set(model.goal)
+
+    def choices(self, state):
+        chosen = []
+        for action in self.model.legal_actions(state):
+            name = action[0]
+            if name == "SAIL":
+                good = action[1] in self.ferries
+            elif name == "DRIVE":
+                good = action[1] in self.trucks
+            elif name in ("BOARD", "DISEMBARK"):
+                good = action[1] in self.trucks and action[2] in self.ferries
+            elif name == "RESET":
+                good = False
+            else:                                               # LOAD, UNLOAD, RESCUE: the acting truck is last
+                good = action[1] in self.packages and action[-1] in self.trucks
+            if good:
+                chosen.append(action)
+        return self._reduce(state, chosen) if self.reduced else chosen
+
+    # ---- routes
+
+    def _measure(self):
+        """dist[i][g][l]: the weight of a cheapest route of truck i from l to g, by roads and the chosen ferries."""
+        model = self.model
+        self.drive_cost = [(1 + self.DEATH_WEIGHT * d) / s if s > 0 else float("inf")
+                           for s, d in zip(model.success, model.death)]
+        self.leave_cost = [1 / s if s > 0 else float("inf") for s in model.success]
+        self.sail_cost = [1 / s if s > 0 else 10.0 for s in model.ferry_success]
+        self.dist = {i: [self._distances(i, g) for g in range(model.n)] for i in self.trucks}
+
+    def _distances(self, i, goal):
+        model = self.model
+        dist, queue = [float("inf")] * model.n, [(0.0, goal)]
+        dist[goal] = 0.0
+        while queue:
+            d, l = heapq.heappop(queue)
+            if d > dist[l]:
+                continue
+            steps = [(d + self.drive_cost[i], near) for near in model.neighbors[l]]
+            for j in self.ferries:
+                if l in model.ferry_ports[j]:
+                    hop = d + self.drive_cost[i] + self.sail_cost[j] + self.leave_cost[i]
+                    steps += [(hop, port) for port in model.ferry_ports[j]]
+            for new, near in steps:
+                if new < dist[near]:
+                    dist[near] = new
+                    heapq.heappush(queue, (new, near))
+        return dist
+
+    def _drop_useless_ferries(self):
+        """Keep a smallest set of ferries (greedily, the least reliable go first) that keeps the route lengths
+        between every two places that matter to the chosen trucks and packages."""
+        model = self.model
+
+        def lengths():
+            self._measure()
+            total = []
+            for i in sorted(self.trucks):
+                starts = [model.initial[0][i]]
+                for k in sorted(self.packages):
+                    if model.weight[k] <= model.capacity[i]:
+                        total += [self.dist[i][model.initial[2][k]][model.initial[0][i]],
+                                  self.dist[i][model.goal[k]][model.initial[2][k]]]
+                        total += [self.dist[i][model.initial[2][q]][model.goal[k]] for q in sorted(self.packages)]
+            return total
+        want = lengths()
+        for j in sorted(self.ferries, key=lambda j: (model.ferry_success[j], j)):
+            kept = self.ferries
+            self.ferries = kept - {j}
+            if any(new > old + 1.5 for new, old in zip(lengths(), want)):
+                self.ferries = kept
+
+    def can_carry(self, i, k):
+        """Whether truck i alone can bring package k from its start to its destination."""
+        model = self.model
+        return (model.weight[k] <= model.capacity[i]
+                and self.dist[i][model.initial[2][k]][model.initial[0][i]] < float("inf")
+                and self.dist[i][model.goal[k]][model.initial[2][k]] < float("inf"))
+
+    # ---- the reduced choices
+
+    def _reduce(self, state, actions):
+        model = self.model
+        trucks, ferries, packages = state
+        n = model.n
+        for action in actions:
+            if action[0] == "UNLOAD" and trucks[action[2]] == model.goal[action[1]]:
+                return [action]
+        inside = [[] for _ in trucks]
+        for k, place in enumerate(packages):
+            if place >= n:
+                inside[place - n].append(k)
+        working = -1
+        for i in self.trucks:
+            here = trucks[i]
+            if here >= 0 and (inside[i] or here >= n or here not in self.rest) and (working < 0 or i < working):
+                working = i
+        movers = [working] if working >= 0 else [i for i in self.trucks if trucks[i] >= 0]
+        targets = {}
+        for i in movers:
+            room = model.capacity[i] - sum(model.weight[k] for k in inside[i])
+            places = {model.goal[k] for k in inside[i]}
+            for k in self.packages:
+                place = packages[k]
+                if place == -1 or model.weight[k] > room:
+                    continue
+                if place >= n:
+                    place = -1 - trucks[place - n]              # in a dead truck, or negative: in a live one
+                if place >= 0 and self.dist[i][model.goal[k]][place] < float("inf"):
+                    places.add(place)
+            targets[i] = [self.dist[i][g] for g in places]
+        kept = []
+        for action in actions:
+            name = action[0]
+            if name == "SAIL":
+                _, j, port, other = action
+                aboard = [i for i in movers if trucks[i] == n + j]
+                if aboard:
+                    good = any(self._best_port(i, j, port, other, dist) for i in aboard for dist in targets[i])
+                else:
+                    good = any(trucks[i] == other and self._worth_boarding(i, j, other, dist)
+                               for i in movers for dist in targets[i])
+            elif name == "UNLOAD":
+                good = False
+            elif name in ("LOAD", "RESCUE"):
+                i = action[-1]
+                good = i in targets and self.dist[i][model.goal[action[1]]][trucks[i]] < float("inf")
+            else:
+                i = action[1]
+                if i not in targets:
+                    continue
+                if name == "DRIVE":
+                    _, _, here, near = action
+                    good = any(self.drive_cost[i] + dist[near] <= dist[here] + 1e-9 < float("inf") for dist in targets[i])
+                elif name == "BOARD":
+                    good = any(self._worth_boarding(i, action[2], trucks[i], dist) for dist in targets[i])
+                else:                                           # DISEMBARK at the best port for some target
+                    port = ferries[action[2]]
+                    good = any(self._best_port(i, action[2], port, port, dist) for dist in targets[i])
+            if good:
+                kept.append(action)
+        return kept
+
+    def _worth_boarding(self, i, j, here, dist):
+        hop = self.drive_cost[i] + self.sail_cost[j] + self.leave_cost[i]
+        return any(hop + dist[port] <= dist[here] + 1e-9 < float("inf")
+                   for port in self.model.ferry_ports[j] if port != here)
+
+    def _best_port(self, i, j, port, choice, dist):
+        """Whether choice is a cheapest port of ferry j, docked at port, for truck i aboard to leave at."""
+        def cost(q):
+            return dist[q] + (self.sail_cost[j] if q != port else 0)
+        least = min(cost(q) for q in self.model.ferry_ports[j])
+        return cost(choice) <= least + 1e-9 < float("inf")
+
+
+class Table:
+    """The value and the policy of a plan, for every state it can meet and every number of steps left.
+
+    Backward dynamic programming over the steps left h (finite horizon Bellman backups):
+        D(s, 0) = 0,   D(s, h) = max over a in B(s) of the expected reward of a + D(next state, steps after a).
+    B(s) is RESET and plan.choices(s). A state that was found but not expanded because of the cap has only RESET.
+    So the set of states is closed, and D is exactly the value of the stored policy in the full game.
+    """
+
+    def __init__(self, plan, horizon, cap=None, keep_values=False):
+        self.plan, self.model, self.horizon = plan, plan.model, horizon
+        self._build(cap)
+        self._solve(keep_values)
+
+    def _outcomes(self, state, action):
+        return self.model.outcomes(state, action)
+
+    def _build(self, cap):
+        model = self.model
+        index, order = {model.initial: 0}, [model.initial]
+        self.actions = []                                       # for each expanded state, its choices
+        gains, rows = [], []                                    # for each action: expected reward, outcomes
+        for state in order:                                     # order grows while it is read
+            if cap is not None and len(order) > cap:
+                break
+            chosen = self.plan.choices(state)
+            self.actions.append(chosen)
+            for action in chosen:
+                gain, row = 0.0, []
+                for p, package, finished, after in self._outcomes(state, action):
+                    if package >= 0:
+                        gain += p * (model.mean_reward[package] + (model.goal_reward if finished else 0))
+                    where = index.get(after)
+                    if where is None:
+                        where = index[after] = len(order)
+                        order.append(after)
+                    row.append((p, where))
+                gains.append(gain)
+                rows.append(row)
+        self.index = index
+        self.size, self.expanded = len(order), len(self.actions)
+        self.capped = self.expanded < self.size
+        self._gains, self._rows = gains, rows
+
+    def _solve(self, keep_values):
+        """One layer is a few numpy operations: states with the same number of choices form a block."""
+        n, horizon = self.size, self.horizon
+        counts = np.fromiter((len(c) for c in self.actions), dtype=np.int64, count=self.expanded)
+        first = np.concatenate(([0], np.cumsum(counts)))
+        blocks, order, at = [], [], 0                           # (the states, the slice of their actions, how many each)
+        for k in np.unique(counts):
+            if k == 0:
+                continue
+            states = np.flatnonzero(counts == k)
+            order.append((first[states][:, None] + np.arange(k)).ravel())
+            blocks.append((states, at, at + k * len(states), int(k)))
+            at += k * len(states)
+        order = np.concatenate(order) if order else np.zeros(0, dtype=np.int64)
+        gains = np.array(self._gains, dtype=np.float64)[order]
+        rows = [self._rows[a] for a in order.tolist()]
+        columns = []                                            # outcome c of every action that has more than c
+        for c in range(max(map(len, rows), default=0)):
+            who = [a for a, row in enumerate(rows) if len(row) > c]
+            columns.append((np.array(who, dtype=np.int64), np.array([rows[a][c][0] for a in who], dtype=np.float64),
+                            np.array([rows[a][c][1] for a in who], dtype=np.int64), len(who) == len(rows)))
+        self.edges = sum(map(len, rows))
+        self._gains = self._rows = None
+        kind = np.uint8 if counts.max(initial=0) < 255 else np.uint16
+        self.policy = np.zeros((horizon + 1, n), dtype=kind)    # 0 is RESET, c + 1 is choice c of the state
+        self.start_values = [0.0]                               # D(initial state, h) for every h
+        values = np.zeros(n)
+        self.values = [values] if keep_values else None
+        for h in range(1, horizon + 1):
+            reset = self.start_values[self.model.steps_after(RESET, h)]
+            q = gains.copy()
+            for who, p, after, every in columns:
+                if every:
+                    q += p * values[after]
+                else:
+                    q[who] += p * values[after]
+            new = np.full(n, reset)
+            for states, low, high, k in blocks:
+                part = q[low:high].reshape(-1, k)
+                best = part.argmax(axis=1)
+                top = part[np.arange(len(states)), best]
+                better = top > reset
+                new[states[better]] = top[better]
+                self.policy[h, states[better]] = best[better] + 1
+            values = new
+            self.start_values.append(float(values[0]))
+            if keep_values:
+                self.values.append(values)
+
+    @property
+    def value(self):
+        return self.start_values[-1]
+
+    def action(self, state, steps_left):
+        where = self.index[state]
+        choice = int(self.policy[steps_left, where])
+        return RESET if choice == 0 else self.actions[where][choice - 1]
+
+
 class Controller:
     """Stochastic Island Logistics controller. See the assignment PDF for the rules."""
 
@@ -173,7 +461,10 @@ class Controller:
         self.model = Model(game)
         self.fallbacks = 0              # times the safety net replaced the policy; the tests require 0
         self.fallback_reason = None
-        self._random = random.Random(0)
+        self.table = self._choose_table()
+
+    def _choose_table(self):
+        return Table(Plan(self.model), int(self.game.horizon), 20000)
 
     def choose_next_action(self, state):
         """Return one legal action string. Whatever _decide does, the string returned is legal."""
@@ -190,5 +481,4 @@ class Controller:
         return "RESET"
 
     def _decide(self, state, steps_left):
-        """Placeholder of stage 1: a random legal action. The real policy comes in stage 2."""
-        return self._random.choice(self.model.legal_actions(state))
+        return self.table.action(state, steps_left)
