@@ -463,8 +463,62 @@ class Controller:
         self.fallback_reason = None
         self.table = self._choose_table()
 
+    # The work of the constructor is counted in estimated seconds (measured once, on a fast laptop), not by the clock,
+    # so the same problem gets the same table everywhere. The clock only stops the search on a very slow machine.
+    STATE_COST, EDGE_COST, LAYER_COST, CALL_COST = 1.2e-5, 1.5e-6, 7e-9, 2e-5
+    MAX_POLICY_BYTES = 10 ** 8
+
     def _choose_table(self):
-        return Table(Plan(self.model), int(self.game.horizon), 20000)
+        """The table with the largest value from the initial state, among the plans that the budget allows to try."""
+        model, horizon = self.model, int(self.game.horizon)
+        limit = 0.5 * horizon + 20
+        self._budget, self._stop = 0.13 * limit, START + 0.4 * limit
+        self.tried = []
+        trucks, packages = range(len(model.truck_ids)), range(len(model.package_ids))
+        best = Table(Plan(model, (), (), ()), horizon)          # only RESET: always possible
+        everything = Plan(model)
+        able = {i: [k for k in packages if everything.can_carry(i, k)] for i in trucks}
+
+        def attempt(i_set, k_set, share, reduced=True):
+            nonlocal best
+            i_set, k_set = frozenset(i_set), frozenset(k_set)
+            if (i_set, k_set, reduced) in seen or self._budget <= 0 or time.monotonic() > self._stop:
+                return None
+            seen.add((i_set, k_set, reduced))
+            per_state = self.STATE_COST + 4 * (self.EDGE_COST + self.LAYER_COST * horizon)
+            cap = int(min(share * self._budget / per_state, self.MAX_POLICY_BYTES / (horizon + 1)))
+            table = Table(Plan(model, i_set, k_set, reduced=reduced), horizon, max(cap, 100))
+            self._budget -= (self.STATE_COST * table.expanded + self.CALL_COST * horizon
+                             + table.edges * (self.EDGE_COST + self.LAYER_COST * horizon))
+            self.tried.append((sorted(i_set), sorted(k_set), reduced, table.size, table.capped, table.value))
+            if table.value > best.value:
+                best = table
+            return table
+        seen = set()
+        carried = {k for i in trucks for k in able[i]}
+        helpers = [i for i in trucks if able[i]]
+        whole = attempt(helpers, carried, 0.4)
+        if whole is not None and not whole.capped:
+            if len(helpers) == len(trucks) and whole.size < 5000:
+                attempt(trucks, packages, 0.8, reduced=False)
+            return best
+        for i in helpers:                                       # one truck, one package
+            for k in able[i]:
+                attempt([i], [k], 0.1)
+        for size in range(1, len(helpers)):                     # every package, few trucks: for the goal reward
+            for some in itertools.combinations(helpers, size):
+                if {k for i in some for k in able[i]} == carried:
+                    attempt(some, carried, 0.15)
+        while True:                                             # grow the best plan by one truck or one package
+            base = best
+            i_set, k_set = base.plan.trucks, base.plan.packages
+            for k in sorted(carried - k_set):
+                attempt(i_set, k_set | {k}, 0.15)
+            for i in helpers:
+                if i not in i_set:
+                    attempt(i_set | {i}, k_set, 0.15)
+            if best is base:
+                return best
 
     def choose_next_action(self, state):
         """Return one legal action string. Whatever _decide does, the string returned is legal."""
