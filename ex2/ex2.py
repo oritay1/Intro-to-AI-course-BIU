@@ -41,6 +41,7 @@ class Model:
         self.weight = [game.package_weight[p] for p in self.package_ids]
         self.goal = [int(game.package_goal[p]) for p in self.package_ids]
         self.rewards = [tuple(game.package_rewards[p]) for p in self.package_ids]
+        self.mean_reward = [sum(r) / len(r) for r in self.rewards]
         self.goal_reward = game.goal_reward
         self.initial = self.compact(game.initial_state)
 
@@ -156,6 +157,12 @@ class Model:
             success, fail = self.success[i], 1 - self.success[i]
         results = [(success, package, finished, after), (fail, -1, False, state), (dead, -1, False, broken)]
         return [result for result in results if result[0] > 0]
+
+
+    @staticmethod
+    def steps_after(action, steps_left):
+        """The steps left after an action: RESET takes 5 and may take the last ones; a goal costs nothing extra."""
+        return max(0, steps_left - (RESET_STEPS if action[0] == "RESET" else 1))
 
 
 class Controller:
