@@ -562,7 +562,7 @@ class Controller:
         model, horizon = self.model, int(self.game.horizon)
         limit = 0.5 * horizon + 20
         self._budget, self._stop = self.BUDGET * limit, START + 0.4 * limit
-        self.tried = []
+        self.tried, self._aside = [], 0.0
         trucks, packages = range(len(model.truck_ids)), range(len(model.package_ids))
         best = Table(Plan(model, (), (), ()), horizon)          # only RESET: always possible
         everything = Plan(model)
@@ -573,9 +573,10 @@ class Controller:
         seen, tried_cap, sizes = {}, {}, {}
         recipe = None                                           # how to build best again, if it had to be dropped
 
-        def attempt(i_set, k_set, share, reduced=True, size=0, expected=0):
+        def attempt(i_set, k_set, share, reduced=True, size=0, expected=0, need=0.0):
             """Build and value one plan, with at most this share of the budget that is left. With a size, the packages
-            are handled in groups of at most this size."""
+            are handled in groups of at most this size. A plan whose expected size is over the cap is skipped, unless
+            it fits in the share `need` of the whole budget."""
             nonlocal best, recipe
             key = frozenset(i_set), frozenset(k_set), reduced, size
             if self._budget <= 0 or time.monotonic() > self._stop:
@@ -583,6 +584,8 @@ class Controller:
             # 3.5 edges for each state; the best table is solved once more, for its policy
             per_state = self.STATE_COST + 3.5 * (self.EDGE_COST + 2 * self.LAYER_COST * horizon)
             cap = max(100, int(min(share * self._budget / per_state, most)))
+            if expected > cap:                                  # a plan that needs more than its share: all or nothing
+                cap = max(cap, int(min(need * (self._budget + self._aside) / per_state, most)))
             if key in seen and (not seen[key][1] or cap < 2 * tried_cap[key]):
                 self._last_size = sizes[key]
                 return seen[key]                                # it was complete, or this cap would change little
@@ -627,12 +630,12 @@ class Controller:
         while open_plans:
             _, team, size, states = heapq.heappop(open_plans)
             larger = size + 1 if size + 1 < len(carried) else 0     # 0: all the packages together
-            children = [(team, larger, 2 * states)] if size else []
-            children += [(tuple(sorted(team + (i,))), size, 25 * states) for i in helpers if i not in team]
-            for child, new_size, expected in children:
+            children = [(team, larger, (2 if larger else 5.5) * states, 0.0 if larger else 0.9)] if size else []
+            children += [(tuple(sorted(team + (i,))), size, 25 * states, 0.0) for i in helpers if i not in team]
+            for child, new_size, expected, need in children:
                 if (child, new_size) in done:
                     continue
-                result = attempt(child, carried, 0.5, size=new_size, expected=expected)
+                result = attempt(child, carried, 0.5, size=new_size, expected=expected, need=need)
                 if result is not None:
                     done.add((child, new_size))
                     if not result[1]:
@@ -650,10 +653,10 @@ class Controller:
         ranked = sorted(helpers, key=lambda i: (-alone[i][0], i))
         if len(helpers) == 1 and not alone[helpers[0]][1]:
             return
-        aside = (1 - self.GROUPS_SHARE) * self._budget
-        self._budget -= aside
+        self._aside = (1 - self.GROUPS_SHARE) * self._budget
+        self._budget -= self._aside
         self._search_groups(attempt, helpers, carried, able)
-        self._budget += aside
+        self._budget, self._aside = self._budget + self._aside, 0.0
         # Teams of two with every package, the best trucks first. A team that fits is extended by the next trucks.
         teams = sorted(itertools.combinations(range(len(ranked)), 2), key=lambda pair: (sum(pair), pair))
         fitted = 0
