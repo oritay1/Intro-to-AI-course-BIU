@@ -361,10 +361,23 @@ class Table:
     So the set of states is closed, and D is exactly the value of the stored policy in the full game.
     """
 
-    def __init__(self, plan, horizon, cap=None, keep_values=False):
+    PACKED = 14                 # two choices share a byte of the policy if no state has more choices than this
+
+    def __init__(self, plan, horizon, cap=None, keep_values=False, keep_policy=True):
         self.plan, self.model, self.horizon = plan, plan.model, horizon
+        self.keep_values, self.keep_policy, self.cap = keep_values, keep_policy, cap
         self._build(cap)
-        self._solve(keep_values)
+        self._solve()
+
+    def drop(self):
+        """Free the memory of a table that can be built again from its plan and cap."""
+        self.index = self.actions = self._gains = self._sizes = self._chances = self._nexts = None
+
+    def add_policy(self):
+        """Solve again and store the policy, for a table that was built only for its value."""
+        self.keep_policy = True
+        self._solve()
+        return self
 
     def _outcomes(self, state, action):
         return self.model.outcomes(state, action)
@@ -406,56 +419,80 @@ class Table:
         self.size, self.expanded = len(order), len(self.actions)
         self.capped = self.expanded < self.size
         self.edges = len(chances)
-        self._gains, self._sizes, self._chances, self._nexts = map(np.array, (gains, sizes, chances, nexts))
+        # views, not copies, of the arrays
+        self._gains, self._chances = (np.frombuffer(a, dtype=np.float64) if a else np.zeros(0) for a in (gains, chances))
+        self._sizes, self._nexts = (np.frombuffer(a, dtype=np.int32) if a else np.zeros(0, dtype=np.int32)
+                                    for a in (sizes, nexts))
 
-    def _solve(self, keep_values):
-        """One layer is a few numpy operations: states with the same number of choices form a block."""
+    def _solve(self):
+        """One layer is a few numpy operations on arrays that are allocated once. States with the same number of
+        choices form a block; outcome c of all the actions is a column, filled with probability 0 where missing."""
         n, horizon = self.size, self.horizon
-        counts = np.fromiter((len(c) for c in self.actions), dtype=np.int64, count=self.expanded)
-        first = np.concatenate(([0], np.cumsum(counts)))
-        blocks, order, at = [], [], 0                           # (the states, the slice of their actions, how many each)
-        for k in np.unique(counts):
+        counts = np.fromiter((len(c) for c in self.actions), dtype=np.int32, count=self.expanded)
+        first = np.concatenate(([0], np.cumsum(counts, dtype=np.int64)))
+        blocks, order, at = [], [], 0                           # (states, the slice of their actions, how many each)
+        for k in np.unique(counts).tolist():
             if k == 0:
                 continue
             states = np.flatnonzero(counts == k)
             order.append((first[states][:, None] + np.arange(k)).ravel())
-            blocks.append((states, at, at + k * len(states), int(k)))
+            blocks.append((states, at, at + k * len(states), k))
             at += k * len(states)
         order = np.concatenate(order) if order else np.zeros(0, dtype=np.int64)
         sizes = self._sizes[order]
         at = np.concatenate(([0], np.cumsum(self._sizes, dtype=np.int64)))[order]
         gains = self._gains[order]
-        columns = []                                            # outcome c of every action that has more than c
+        full, rare = [], []                                     # columns of every action, or of the few that have it
         for c in range(int(sizes.max(initial=0))):
             who = np.flatnonzero(sizes > c)
-            columns.append((who, self._chances[at[who] + c], self._nexts[at[who] + c].astype(np.int64),
-                            len(who) == len(sizes)))
-        self._gains = self._sizes = self._chances = self._nexts = None
-        kind = np.uint8 if counts.max(initial=0) < 255 else np.uint16
-        self.policy = np.zeros((horizon + 1, n), dtype=kind)    # 0 is RESET, c + 1 is choice c of the state
+            p, after = self._chances[at[who] + c], self._nexts[at[who] + c]
+            if len(who) > len(sizes) // 4:
+                p_all, after_all = np.zeros(len(sizes)), np.zeros(len(sizes), dtype=np.intp)
+                p_all[who], after_all[who] = p, after
+                full.append((p_all, after_all))
+            else:
+                rare.append((who, p, after.astype(np.intp)))
+            del who, p, after
+        del order, sizes, at, first
+        if self.keep_policy:
+            self._gains = self._sizes = self._chances = self._nexts = None
+        most = int(counts.max(initial=0))
+        self.packed = most <= self.PACKED
+        if self.keep_policy:                                    # 0 is RESET, c + 1 is choice c of the state
+            kind = np.uint8 if most < 255 else np.uint16
+            self.policy = np.zeros((horizon + 1, (n + 1) // 2 if self.packed else n), dtype=kind)
+            layer = np.zeros(n + n % 2, dtype=kind)
         self.start_values = [0.0]                               # D(initial state, h) for every h
-        values = np.zeros(n)
-        self.values = [values] if keep_values else None
+        values, new = np.zeros(n), np.zeros(n)
+        q, part = np.zeros(len(gains)), np.zeros(len(gains))
+        self.values = [values.copy()] if self.keep_values else None
         for h in range(1, horizon + 1):
             reset = self.start_values[self.model.steps_after(RESET, h)]
-            q = gains.copy()
-            for who, p, after, every in columns:
-                if every:
-                    q += p * values[after]
-                else:
-                    q[who] += p * values[after]
-            new = np.full(n, reset)
+            q[:] = gains
+            for p, after in full:
+                np.take(values, after, out=part, mode="clip")   # clip only avoids a hidden copy: after is in range
+                np.multiply(part, p, out=part)
+                np.add(q, part, out=q)
+            for who, p, after in rare:
+                q[who] += p * values[after]
+            new[:] = reset
+            if self.keep_policy:
+                layer[:] = 0
             for states, low, high, k in blocks:
-                part = q[low:high].reshape(-1, k)
-                best = part.argmax(axis=1)
-                top = part[np.arange(len(states)), best]
-                better = top > reset
-                new[states[better]] = top[better]
-                self.policy[h, states[better]] = best[better] + 1
-            values = new
+                options = q[low:high].reshape(-1, k)
+                if self.keep_policy:
+                    best = options.argmax(axis=1)
+                    top = options[np.arange(len(states)), best]
+                    layer[states] = np.where(top > reset, best + 1, 0)
+                else:
+                    top = options.max(axis=1)
+                new[states] = np.maximum(top, reset)
+            if self.keep_policy:
+                self.policy[h] = layer[::2] | layer[1::2] << 4 if self.packed else layer[:n]
+            values, new = new, values
             self.start_values.append(float(values[0]))
-            if keep_values:
-                self.values.append(values)
+            if self.keep_values:
+                self.values.append(values.copy())
 
     @property
     def value(self):
@@ -463,7 +500,10 @@ class Table:
 
     def action(self, state, steps_left):
         where = self.index[state]
-        choice = int(self.policy[steps_left, where])
+        if self.packed:
+            choice = int(self.policy[steps_left, where >> 1]) >> 4 * (where & 1) & 15
+        else:
+            choice = int(self.policy[steps_left, where])
         return RESET if choice == 0 else self.actions[where][choice - 1]
 
 
@@ -479,60 +519,96 @@ class Controller:
 
     # The work of the constructor is counted in estimated seconds (measured once, on a fast laptop), not by the clock,
     # so the same problem gets the same table everywhere. The clock only stops the search on a very slow machine.
-    STATE_COST, EDGE_COST, LAYER_COST, CALL_COST = 1.2e-5, 1.5e-6, 7e-9, 2e-5
-    MAX_POLICY_BYTES = 10 ** 8
+    STATE_COST, EDGE_COST, LAYER_COST, CALL_COST = 7e-6, 6e-7, 4e-9, 2e-5
+    BUDGET = 0.085              # of the time limit
+    STATE_BYTES, MAX_BYTES = 600, 3.8e8
 
     def _choose_table(self):
         """The table with the largest value from the initial state, among the plans that the budget allows to try."""
         model, horizon = self.model, int(self.game.horizon)
         limit = 0.5 * horizon + 20
-        self._budget, self._stop = 0.13 * limit, START + 0.4 * limit
+        self._budget, self._stop = self.BUDGET * limit, START + 0.4 * limit
         self.tried = []
         trucks, packages = range(len(model.truck_ids)), range(len(model.package_ids))
         best = Table(Plan(model, (), (), ()), horizon)          # only RESET: always possible
         everything = Plan(model)
         able = {i: [k for k in packages if everything.can_carry(i, k)] for i in trucks}
-
-        def attempt(i_set, k_set, share, reduced=True):
-            nonlocal best
-            i_set, k_set = frozenset(i_set), frozenset(k_set)
-            if (i_set, k_set, reduced) in seen or self._budget <= 0 or time.monotonic() > self._stop:
-                return None
-            seen.add((i_set, k_set, reduced))
-            per_state = self.STATE_COST + 4 * (self.EDGE_COST + self.LAYER_COST * horizon)
-            cap = int(min(share * self._budget / per_state, self.MAX_POLICY_BYTES / (horizon + 1)))
-            table = Table(Plan(model, i_set, k_set, reduced=reduced), horizon, max(cap, 100))
-            self._budget -= (self.STATE_COST * table.expanded + self.CALL_COST * horizon
-                             + table.edges * (self.EDGE_COST + self.LAYER_COST * horizon))
-            self.tried.append((sorted(i_set), sorted(k_set), reduced, table.size, table.capped, table.value))
-            if table.value > best.value:
-                best = table
-            return table
-        seen = set()
         carried = {k for i in trucks for k in able[i]}
         helpers = [i for i in trucks if able[i]]
-        whole = attempt(helpers, carried, 0.4)
-        if whole is not None and not whole.capped:
-            if len(helpers) == len(trucks) and whole.size < 5000:
-                attempt(trucks, packages, 0.8, reduced=False)
-            return best
-        for i in helpers:                                       # one truck, one package
+        most = self.MAX_BYTES / (self.STATE_BYTES + (horizon + 1) / 2)
+        seen = {}
+        recipe = None                                           # how to build best again, if it had to be dropped
+
+        def attempt(i_set, k_set, share, reduced=True):
+            """Build and value one plan, with at most this share of the budget that is left."""
+            nonlocal best, recipe
+            key = frozenset(i_set), frozenset(k_set), reduced
+            if key in seen or self._budget <= 0 or time.monotonic() > self._stop:
+                return seen.get(key)
+            # 3.5 edges for each state; the best table is solved once more, for its policy
+            per_state = self.STATE_COST + 3.5 * (self.EDGE_COST + 2 * self.LAYER_COST * horizon)
+            cap = max(100, int(min(share * self._budget / per_state, most)))
+            if recipe is None and best.size > 0.2 * most:       # no room for two large tables at once
+                recipe = best.plan, best.cap
+                self._budget -= self._work(best)
+                best.drop()
+            plan = Plan(model, i_set, k_set, reduced=reduced)
+            table = Table(plan, horizon, cap, keep_policy=False)
+            self._budget -= self._work(table)
+            seen[key] = value, capped = table.value, table.capped
+            self.tried.append((sorted(i_set), sorted(k_set), reduced, table.size, capped, value))
+            if value > best.value:
+                best, recipe = table, None
+            return value, capped
+
+        self._search(attempt, helpers, carried, able, lambda: best)
+        if recipe is not None:
+            return Table(recipe[0], horizon, recipe[1])
+        return best.add_policy()
+
+    def _work(self, table):
+        """The estimated seconds of building and valuing a table once."""
+        return (self.STATE_COST * table.expanded + self.CALL_COST * table.horizon
+                + table.edges * (self.EDGE_COST + self.LAYER_COST * table.horizon))
+
+    def _search(self, attempt, helpers, carried, able, best):
+        """The order in which plans are tried: every package with more and more trucks, then growing from below."""
+        # One truck with all it can carry: cheap, and it ranks the trucks.
+        alone = {i: attempt([i], able[i], 0.1) or (0.0, True) for i in helpers}
+        ranked = sorted(helpers, key=lambda i: (-alone[i][0], i))
+        if len(helpers) == 1 and not alone[helpers[0]][1]:
+            return
+        # Teams of two with every package, the best trucks first. A team that fits is extended by the next trucks.
+        teams = sorted(itertools.combinations(range(len(ranked)), 2), key=lambda pair: (sum(pair), pair))
+        fitted = 0
+        for pair in teams:
+            team = [ranked[r] for r in pair]
+            if fitted >= 2 or not carried <= {k for i in team for k in able[i]}:
+                continue
+            result = attempt(team, carried, 0.45)
+            while result is not None and not result[1]:
+                fitted += 1
+                rest = [i for i in ranked if i not in team]
+                if not rest:                                    # nothing was left out; a tiny map may do without rules
+                    if best().size < 5000:
+                        attempt(range(len(self.model.truck_ids)), range(len(self.model.package_ids)), 0.9, reduced=False)
+                    return
+                team.append(rest[0])
+                result = attempt(team, carried, 0.6)
+        # Growth: the best single delivery, then one more truck or one more package as long as the value rises.
+        for i in helpers:
             for k in able[i]:
-                attempt([i], [k], 0.1)
-        for size in range(1, len(helpers)):                     # every package, few trucks: for the goal reward
-            for some in itertools.combinations(helpers, size):
-                if {k for i in some for k in able[i]} == carried:
-                    attempt(some, carried, 0.15)
-        while True:                                             # grow the best plan by one truck or one package
-            base = best
+                attempt([i], [k], 0.05)
+        while True:
+            base = best()
             i_set, k_set = base.plan.trucks, base.plan.packages
             for k in sorted(carried - k_set):
-                attempt(i_set, k_set | {k}, 0.15)
+                attempt(i_set, k_set | {k}, 0.2)
             for i in helpers:
                 if i not in i_set:
-                    attempt(i_set | {i}, k_set, 0.15)
-            if best is base:
-                return best
+                    attempt(i_set | {i}, k_set, 0.2)
+            if best() is base:
+                return
 
     def choose_next_action(self, state):
         """Return one legal action string. Whatever _decide does, the string returned is legal."""
