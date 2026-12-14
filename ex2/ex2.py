@@ -1,7 +1,9 @@
 """Assignment 2: a controller for the stochastic Island Logistics domain (work in progress)."""
+import gc
 import heapq
 import itertools
 import time
+from array import array
 
 START = time.monotonic()        # the time limit of a run includes the import of this file
 
@@ -368,31 +370,43 @@ class Table:
         return self.model.outcomes(state, action)
 
     def _build(self, cap):
-        model = self.model
+        """Find the states and store the outcomes of their choices in flat arrays. Equal tuples are kept once."""
+        model, choices, outcomes = self.model, self.plan.choices, self._outcomes
+        once = {}
         index, order = {model.initial: 0}, [model.initial]
         self.actions = []                                       # for each expanded state, its choices
-        gains, rows = [], []                                    # for each action: expected reward, outcomes
+        gains, sizes = array("d"), array("i")                   # for each action: expected reward, outcomes
+        chances, nexts = array("d"), array("i")                 # for each outcome: probability, next state
+        collecting = gc.isenabled()
+        gc.disable()                                            # no cycles are made here, only very many tuples
         for state in order:                                     # order grows while it is read
             if cap is not None and len(order) > cap:
                 break
-            chosen = self.plan.choices(state)
-            self.actions.append(chosen)
+            chosen = tuple(choices(state))
+            self.actions.append(once.setdefault(chosen, chosen))
             for action in chosen:
-                gain, row = 0.0, []
-                for p, package, finished, after in self._outcomes(state, action):
+                gain, size = 0.0, 0
+                for p, package, finished, after in outcomes(state, action):
                     if package >= 0:
                         gain += p * (model.mean_reward[package] + (model.goal_reward if finished else 0))
                     where = index.get(after)
                     if where is None:
-                        where = index[after] = len(order)
+                        where = len(order)
+                        after = tuple([once.setdefault(part, part) for part in after])
+                        index[after] = where
                         order.append(after)
-                    row.append((p, where))
+                    chances.append(p)
+                    nexts.append(where)
+                    size += 1
                 gains.append(gain)
-                rows.append(row)
+                sizes.append(size)
+        if collecting:
+            gc.enable()
         self.index = index
         self.size, self.expanded = len(order), len(self.actions)
         self.capped = self.expanded < self.size
-        self._gains, self._rows = gains, rows
+        self.edges = len(chances)
+        self._gains, self._sizes, self._chances, self._nexts = map(np.array, (gains, sizes, chances, nexts))
 
     def _solve(self, keep_values):
         """One layer is a few numpy operations: states with the same number of choices form a block."""
@@ -408,15 +422,15 @@ class Table:
             blocks.append((states, at, at + k * len(states), int(k)))
             at += k * len(states)
         order = np.concatenate(order) if order else np.zeros(0, dtype=np.int64)
-        gains = np.array(self._gains, dtype=np.float64)[order]
-        rows = [self._rows[a] for a in order.tolist()]
+        sizes = self._sizes[order]
+        at = np.concatenate(([0], np.cumsum(self._sizes, dtype=np.int64)))[order]
+        gains = self._gains[order]
         columns = []                                            # outcome c of every action that has more than c
-        for c in range(max(map(len, rows), default=0)):
-            who = [a for a, row in enumerate(rows) if len(row) > c]
-            columns.append((np.array(who, dtype=np.int64), np.array([rows[a][c][0] for a in who], dtype=np.float64),
-                            np.array([rows[a][c][1] for a in who], dtype=np.int64), len(who) == len(rows)))
-        self.edges = sum(map(len, rows))
-        self._gains = self._rows = None
+        for c in range(int(sizes.max(initial=0))):
+            who = np.flatnonzero(sizes > c)
+            columns.append((who, self._chances[at[who] + c], self._nexts[at[who] + c].astype(np.int64),
+                            len(who) == len(sizes)))
+        self._gains = self._sizes = self._chances = self._nexts = None
         kind = np.uint8 if counts.max(initial=0) < 255 else np.uint16
         self.policy = np.zeros((horizon + 1, n), dtype=kind)    # 0 is RESET, c + 1 is choice c of the state
         self.start_values = [0.0]                               # D(initial state, h) for every h
