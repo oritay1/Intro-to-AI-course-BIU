@@ -721,15 +721,48 @@ class Table:
         return RESET if choice == 0 else self.actions[where][choice - 1]
 
 
+class OnlyReset:
+    """The table of last resort: RESET in every state. It uses no other class, so it cannot fail with them."""
+    value, size = 0.0, 1
+
+    def action(self, state, steps_left):
+        return RESET
+
+
 class Controller:
     """Stochastic Island Logistics controller. See the assignment PDF for the rules."""
 
     def __init__(self, game):
         self.game = game
-        self.model = Model(game)
         self.fallbacks = 0              # times the safety net replaced the policy; the tests require 0
         self.fallback_reason = None
-        self.table = self._choose_table()
+        self.tried = []                 # what the search built, for the tests
+        self._recipes = []              # (plan, cap, most_work) of the last tables that were the best, see _safe_table
+        self.model = self.table = None
+        self.table = self._safe_table()
+
+    def _safe_table(self):
+        """The table of _choose_table. If anything in it fails, the best table that was built, built again from its
+        recipe (the failure may have left the table itself half done), then the ones before it, then only RESET."""
+        try:
+            self.model = Model(self.game)
+            return self._choose_table()
+        except Exception as error:                              # never expected; MemoryError is one too
+            self._failed(error)
+        while self._recipes:
+            plan, cap, most_work = self._recipes.pop()
+            try:
+                horizon = int(self.game.horizon)
+                if time.monotonic() > START + 0.5 * (0.5 * horizon + 20):
+                    break                                       # no time to build: RESET is better than a timeout
+                return Table(plan, horizon, cap, most_work=most_work)
+            except Exception as error:
+                self._failed(error)
+        return OnlyReset()
+
+    def _failed(self, error):
+        self.fallbacks += 1
+        self.fallback_reason = repr(error)
 
     # The work of the constructor is counted in estimated seconds (measured once, on a fast laptop), not by the clock,
     # so the same problem gets the same table everywhere. The clock only stops the search on a very slow machine.
@@ -745,6 +778,7 @@ class Controller:
     RELAY_SHARE, RELAYS = 0.04, 3  # an extra share of the budget for relays, and how many queues get one
     GROWTH = {("size", False): 3, ("size", True): 3, ("truck", False): 25, ("truck", True): 13, ("hubs", False): 4,
               ("hubs", True): 12}      # see _search_plans
+    MOST_TEAMS = 3000           # the most teams that _search_plans goes over before it builds its first plan
     STATE_BYTES, MAX_BYTES = 600, 3e8
 
     def _choose_table(self):
@@ -752,7 +786,7 @@ class Controller:
         model, horizon = self.model, int(self.game.horizon)
         limit = 0.5 * horizon + 20
         self._budget, self._stop = self.BUDGET * limit, START + 0.4 * limit
-        self.tried, whole = [], self._budget
+        whole = self._budget
         trucks, packages = range(len(model.truck_ids)), range(len(model.package_ids))
         best = Table(Plan(model, (), (), ()), horizon)          # only RESET: always possible
         everything = Plan(model)
@@ -807,14 +841,11 @@ class Controller:
             self.tried.append((sorted(i_set), sorted(k_set), size, table.size, table.capped, table.value, fill, hubs, collect, queue))
             if table.value > best.value:
                 best, recipe = table, None
+                self._recipes = self._recipes[-2:] + [(plan, cap, most_work)]
             return seen[key]
 
         if helpers:
-            try:
-                self._search(attempt, hubs_of, helpers, carried, able, lambda: best)
-            except Exception as error:                          # never expected: the best table so far is still valid
-                self.fallbacks += 1
-                self.fallback_reason = repr(error)
+            self._search(attempt, hubs_of, helpers, carried, able, lambda: best)
         if recipe is not None:
             return Table(recipe[0], horizon, recipe[1], most_work=recipe[2])
         return best.add_policy()
@@ -915,10 +946,27 @@ class Controller:
                 push(value * min(max(gain.get(kind, 1.0), 1.0), self.MOST_GAIN), (kind, times, value, states), new)
 
         covers = lambda team: carried <= {k for i in team for k in able[i]}
-        least = min((n for n in range(1, len(ranked) + 1) if any(map(covers, itertools.combinations(ranked, n)))), default=0)
+
+        def cover(team):
+            """A small team that starts with this one and can carry everything: the most useful truck is added each time."""
+            team, left = list(team), carried - {k for i in team for k in able[i]}
+            while left:
+                team.append(max(ranked, key=lambda i: len(left & set(able[i]))))        # the first one of the best
+                left = left - set(able[team[-1]])
+            return tuple(team)
+
+        # every team of the least size, in every order; if there are too many, one good team from each truck
+        if 2 ** len(ranked) <= self.MOST_TEAMS:
+            least = min((n for n in range(1, len(ranked) + 1) if any(map(covers, itertools.combinations(ranked, n)))), default=0)
+        else:
+            least = min(len(cover((i,))) for i in ranked)
         for queue in (True, False):
             for number in {least, max(2, least)} if 0 < least <= len(ranked) else ():
-                for team in (itertools.permutations if queue else itertools.combinations)(ranked, number):
+                if math.perm(len(ranked), number) <= self.MOST_TEAMS:
+                    teams = (itertools.permutations if queue else itertools.combinations)(ranked, number)
+                else:
+                    teams = [cover((i,)) for i in ranked]
+                for team in teams:
                     if covers(team):
                         push(0.0, None, (team, queue, 1, False, queue, True))
         aside = self.RELAX_SHARE * self._budget
