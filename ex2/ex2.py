@@ -826,6 +826,7 @@ class Controller:
     MOST_GAIN = 1.2             # the largest factor that a change is expected to add to the value
     RELAX_SHARE = 0.15          # of the rest, for the last step of _search_plans
     RELAY_SHARE, RELAYS = 0.04, 3  # an extra share of the budget for relays, and how many queues get one
+    CLOSE, POLISHED = 0.9, 40   # _polish changes only plans whose value is at least this part of the best, and so many
     GROWTH = {("size", False): 3, ("size", True): 3, ("truck", False): 25, ("truck", True): 13, ("hubs", False): 4,
               ("hubs", True): 12}      # see _search_plans
     MOST_TEAMS = 3000           # the most teams that _search_plans goes over before it builds its first plan
@@ -1084,6 +1085,48 @@ class Controller:
                 for each in dict.fromkeys((whole, size)):
                     if self._budget > left:
                         build((team, True, each, True, collect, fill), self.RELAY_SHARE)   # far fewer states than the queue
+        self._polish(build, built, hubs_of, ranked, carried, whole, biggest, growth)
+
+    def _polish(self, build, built, hubs_of, ranked, carried, whole, biggest, growth):
+        """What is left of the budget goes to small changes of the best plans for all the packages, the changes with the
+        fewest expected states first: another order of a queue, one step in the size of the groups, one truck more or less,
+        with or without a rule. Nothing before it depends on it, so it can only help."""
+        done = set()
+        while len(done) < self.POLISHED and self._budget > 0 and not self._late():
+            fresh = [plan for plan in built if plan not in done and not built[plan][1]]
+            if not fresh:
+                return
+            top = max(result[0] for result in built.values())
+            plan = max(fresh, key=lambda plan: built[plan][0])
+            if built[plan][0] < self.CLOSE * top:
+                return
+            done.add(plan)
+            (team, queue, size, hubs, collect, fill), states = plan, built[plan][2]
+            more = growth["truck", queue]
+            changes = []                                        # (expected states, the new plan)
+            if queue:
+                for a, b in itertools.combinations(range(len(team)), 2):
+                    if len(team) > 8 and b > a + 1:             # a long queue: only neighbors change places
+                        continue
+                    other = list(team)
+                    other[a], other[b] = other[b], other[a]
+                    changes.append((1.2 * states, (tuple(other), queue, size, hubs, collect, fill)))
+            if size and size != whole:
+                changes.append((growth["size", queue] * states, (team, queue, size + 1 if size + 1 < biggest else whole, hubs, collect, fill)))
+            if collect:
+                changes.append((2 * states, (team, queue, size, hubs, False, fill)))
+            if fill:
+                changes.append((3 * states, (team, queue, size, hubs, collect, False)))
+            for i in ranked:
+                if i not in team:
+                    changes += [(more * states, (new, queue, size, hubs, collect, fill))
+                                for new in ((team + (i,), (i,) + team) if queue else (tuple(sorted(team + (i,))),))]
+            if not hubs and len(team) > 1 and hubs_of(team, carried):
+                changes.append((states if queue else growth["hubs", False] * states, (team, queue, size, True, collect, fill)))
+            self.model.work += self.PUSH_COST * len(changes) * (1 + len(team) / 10)
+            for expected, new in sorted(changes, key=lambda change: change[0]):
+                if new not in built:
+                    build(new, 1.0, expected)
 
     def choose_next_action(self, state):
         """Return one legal action string. Whatever _decide does, the string returned is legal."""
