@@ -53,6 +53,26 @@ class Model:
         self.mean_reward = [sum(r) / len(r) for r in self.rewards]
         self.goal_reward = game.goal_reward
         self.initial = self.compact(game.initial_state)
+        # for the plans: the ferries of every port, the region of every place (what roads and all the ferries connect),
+        # and what several plans share. work: the estimated seconds of all that is not the building of tables
+        self.port_ferries = [[] for _ in range(self.n)]
+        for j, ports in enumerate(self.ferry_ports):
+            for l in ports:
+                self.port_ferries[l].append(j)
+        self.region = [-1] * self.n
+        for seed in range(self.n):
+            queue = [seed] if self.region[seed] < 0 else []
+            while queue:
+                l = queue.pop()
+                if self.region[l] < 0:
+                    self.region[l] = seed
+                    queue += self.neighbors[l]
+                    for j in self.port_ferries[l]:
+                        if self.region[self.ferry_ports[j][0]] < 0 or self.region[self.ferry_ports[j][-1]] < 0:
+                            queue += self.ferry_ports[j]
+        self.routes, self.useful, self.work = {}, {}, 0.0
+        self.limit = 0.5 * int(game.horizon) + 20               # seconds for the whole run
+        self.row_cost = 5e-7 * (self.n + sum(map(len, self.neighbors)) + sum(map(len, self.ferry_ports)))
 
     def compact(self, state):
         """The compact form of a state of the engine (PDF, section 4)."""
@@ -177,6 +197,39 @@ class Model:
 INFINITY = float("inf")
 
 
+class Routes(dict):
+    """dist[g][l]: the weight of a cheapest route of one truck from l to g, by roads and some of the ferries. The row of
+    a destination g is computed when it is first needed, and its work is counted in model.work."""
+
+    def __init__(self, model, drive, leave, sail, ferries):
+        self.model, self.drive, self.leave, self.sail, self.ferries = model, drive, leave, sail, ferries
+
+    def __missing__(self, goal):
+        model, drive = self.model, self.drive
+        dist, queue, left = [INFINITY] * model.n, [(0.0, goal)], set(self.ferries)
+        dist[goal] = 0.0
+        while queue:
+            d, l = heapq.heappop(queue)
+            if d > dist[l]:
+                continue
+            new = d + drive
+            for near in model.neighbors[l]:
+                if new < dist[near]:
+                    dist[near] = new
+                    heapq.heappush(queue, (new, near))
+            for j in model.port_ferries[l]:
+                if j in left:                                   # the first port that is reached is the best for all of them
+                    left.remove(j)
+                    new = d + drive + self.sail[j] + self.leave
+                    for port in model.ferry_ports[j]:
+                        if new < dist[port]:
+                            dist[port] = new
+                            heapq.heappush(queue, (new, port))
+        model.work += model.row_cost
+        self[goal] = dist
+        return dist
+
+
 class Plan:
     """Which trucks, ferries and packages a table may use, and which of their legal actions.
 
@@ -211,7 +264,7 @@ class Plan:
         self.ferries = frozenset(range(len(model.ferry_ids)) if ferries is None else ferries)
         if reduced:
             if ferries is None:
-                self._drop_useless_ferries()
+                self._drop_useless_ferries(self.DROP_WORK * model.limit)
             self._measure()
             self.order, self._moves = sorted(self.trucks), {}
             if relay:
@@ -251,86 +304,64 @@ class Plan:
     def _measure(self):
         """dist[i][g][l]: the weight of a cheapest route of truck i from l to g, by roads and the chosen ferries."""
         model = self.model
-        self.drive_cost = [(1 + self.DEATH_WEIGHT * d) / s if s > 0 else float("inf")
-                           for s, d in zip(model.success, model.death)]
-        self.leave_cost = [1 / s if s > 0 else float("inf") for s in model.success]
+        self.drive_cost = [(1 + self.DEATH_WEIGHT * d) / s if s > 0 else INFINITY for s, d in zip(model.success, model.death)]
+        self.leave_cost = [1 / s if s > 0 else INFINITY for s in model.success]
         self.sail_cost = [1 / s if s > 0 else 10.0 for s in model.ferry_success]
-        # they depend only on the truck and the ferries, so they are kept in the model for every plan
-        cache = model.__dict__.setdefault("routes", {})
-        for i in self.trucks:
+        self.dist = {}
+        for i in self.trucks:                                   # they depend only on the truck and the ferries: shared by the plans
             key = i, self.ferries
-            if key not in cache:
-                cache[key] = [self._distances(i, g) for g in range(model.n)]
-                model.__dict__["route_work"] = model.__dict__.get("route_work", 0) + model.n * model.n   # for the budget
-        self.dist = {i: cache[i, self.ferries] for i in self.trucks}
+            if key not in model.routes:
+                model.routes[key] = Routes(model, self.drive_cost[i], self.leave_cost[i], self.sail_cost, self.ferries)
+            self.dist[i] = model.routes[key]
 
-    def _distances(self, i, goal):
-        model = self.model
-        dist, queue = [float("inf")] * model.n, [(0.0, goal)]
-        dist[goal] = 0.0
-        while queue:
-            d, l = heapq.heappop(queue)
-            if d > dist[l]:
-                continue
-            steps = [(d + self.drive_cost[i], near) for near in model.neighbors[l]]
-            for j in self.ferries:
-                if l in model.ferry_ports[j]:
-                    hop = d + self.drive_cost[i] + self.sail_cost[j] + self.leave_cost[i]
-                    steps += [(hop, port) for port in model.ferry_ports[j]]
-            for new, near in steps:
-                if new < dist[near]:
-                    dist[near] = new
-                    heapq.heappush(queue, (new, near))
-        return dist
+    PAIR_COST = 6e-8            # the seconds of looking at one route, in the estimates below
+    DROP_WORK = 0.005           # of the time limit: the most work that _drop_useless_ferries may take
 
-    def _drop_useless_ferries(self):
+    @staticmethod
+    def places_of(model, packages):
+        """The places that the routes of a plan for these packages lead to."""
+        return {model.initial[2][k] for k in packages} | {model.goal[k] for k in packages}
+
+    def _drop_useless_ferries(self, limit):
         """Keep a smallest set of ferries (greedily, the least reliable go first) that keeps the route lengths
-        between every two places that matter to the chosen trucks and packages."""
+        between every two places that matter to the chosen trucks and packages. If that is too much work, keep all the
+        ferries of their regions."""
         model = self.model
+        key = self.trucks, self.packages
+        if key in model.useful:
+            self.ferries = model.useful[key]
+            return
+        regions = {model.region[model.initial[0][i]] for i in self.trucks}
+        self.ferries = frozenset(j for j in self.ferries if model.region[model.ferry_ports[j][0]] in regions)
+        rows = len(self.places_of(model, self.packages))
+        pairs = len(self.trucks) * len(self.packages) * (len(self.packages) + 2) * self.PAIR_COST
+        tries = len(self.ferries) + 1 if self.ferries else 0
+        if tries and tries * (len(self.trucks) * rows * model.row_cost + pairs) <= limit:
+            model.work += tries * pairs
 
-        def lengths():
-            self._measure()
-            total = []
-            for i in sorted(self.trucks):
-                starts = [model.initial[0][i]]
-                for k in sorted(self.packages):
-                    if model.weight[k] <= model.capacity[i]:
-                        total += [self.dist[i][model.initial[2][k]][model.initial[0][i]],
-                                  self.dist[i][model.goal[k]][model.initial[2][k]]]
-                        total += [self.dist[i][model.initial[2][q]][model.goal[k]] for q in sorted(self.packages)]
-            return total
-        want = lengths()
-        for j in sorted(self.ferries, key=lambda j: (model.ferry_success[j], j)):
-            kept = self.ferries
-            self.ferries = kept - {j}
-            if any(new > old + 1.5 for new, old in zip(lengths(), want)):
-                self.ferries = kept
-
-    def can_carry(self, i, k):
-        """Whether truck i alone can bring package k from its start to its destination."""
-        model = self.model
-        return (model.weight[k] <= model.capacity[i]
-                and self.dist[i][model.initial[2][k]][model.initial[0][i]] < float("inf")
-                and self.dist[i][model.goal[k]][model.initial[2][k]] < float("inf"))
-
-    def regions(self):
-        """The size of the largest set of packages that are connected by the routes of the trucks."""
-        seeds, size = set(self.packages), 0
-        while seeds:
-            found, queue = set(), [min(seeds)]
-            while queue:
-                k = queue.pop()
-                found.add(k)
-                queue += [q for q in self.packages - found - set(queue) if any(
-                    dist[self.model.initial[2][q]][self.model.initial[2][k]] < float("inf") for dist in self.dist.values())]
-            seeds -= found
-            size = max(size, len(found))
-        return size
+            def lengths():
+                self._measure()
+                total = []
+                for i in sorted(self.trucks):
+                    dist, start = self.dist[i], model.initial[0][i]
+                    for k in sorted(self.packages):
+                        if model.weight[k] <= model.capacity[i]:
+                            total += [dist[model.initial[2][k]][start], dist[model.goal[k]][model.initial[2][k]]]
+                            total += [dist[model.initial[2][q]][model.goal[k]] for q in sorted(self.packages)]
+                return total
+            want = lengths()
+            for j in sorted(self.ferries, key=lambda j: (model.ferry_success[j], j)):
+                kept = self.ferries
+                self.ferries = kept - {j}
+                if any(new > old + 1.5 for new, old in zip(lengths(), want)):
+                    self.ferries = kept
+        model.useful[key] = self.ferries
 
     def make_groups(self, size):
         """An ordered partition of the packages into groups of at most this size. A group starts with the package
         that is nearest to what came before, and takes the packages whose start and destination are nearest to it."""
         model, left, groups = self.model, set(self.packages), []
+        model.work += 8 * self.PAIR_COST * len(self.trucks) * len(left) * (len(left) / size + 2) / 2
 
         def far(a, b):
             return min((self.dist[i][b][a] for i in self.trucks), default=0.0)
@@ -428,6 +459,7 @@ class Plan:
     def _find_gates(self):
         """gate[i]: the hub of truck i. before[i][g]: the places from which its cheapest route to g passes there."""
         self.gate, self.before = {}, {}
+        self.model.work += 2 * self.PAIR_COST * len(self.order) * len(self.model.goal) * self.model.n
         for i in self.order:
             dist, start = self.dist[i], self.model.initial[0][i]
             self.gate[i] = next((l for l in sorted(self.hubs) if dist[l][start] < INFINITY), -1)
@@ -500,6 +532,7 @@ class Plan:
         """Up to two places where trucks may hand packages over. A place counts the packages whose cheapest route
         passes through it after their start; among equals, the nearest to the starts of the packages."""
         model, left, hubs = self.model, set(self.packages), []
+        model.work += 4 * self.PAIR_COST * model.n * len(left) * len(self.trucks)
 
         def passes(k, l):
             start, goal = model.initial[2][k], model.goal[k]
@@ -543,10 +576,11 @@ class Table:
     LOOK = 200                  # while plans are compared, only so many layers are computed
     PACKED = 14                 # two choices share a byte of the policy if no state has more choices than this
 
-    def __init__(self, plan, horizon, cap=None, keep_values=False, keep_policy=True, most_work=None):
+    def __init__(self, plan, horizon, cap=None, keep_values=False, keep_policy=True, most_work=None, stop=None):
         self.plan, self.model, self.horizon = plan, plan.model, horizon
         self.keep_values, self.keep_policy, self.cap = keep_values, keep_policy, cap
         self.most_work = most_work              # (seconds, per state, per outcome): a cap on the estimated work too
+        self.stop, self.stopped = stop, False   # a time of the clock at which the building ends, and whether it did
         self._build(cap)
         self._solve()
 
@@ -570,7 +604,7 @@ class Table:
         The order matters only when the cap is reached: likely states go first. The level of a state is the least sum,
         over the paths to it, of -log(p / the probability of the likeliest outcome that changes the state). So a state
         with few deaths goes before one with many. After that the states are numbered: expanded ones, then the rest."""
-        model, choices, outcomes = self.model, self.plan.choices, self._outcomes
+        model = self.model
         once = {}
         index, order = {model.initial: 0}, [model.initial]
         self.actions = []                                       # for each expanded state, its choices
@@ -578,6 +612,28 @@ class Table:
         chances, nexts = array("d"), array("i")                 # for each outcome: probability, next state
         collecting = gc.isenabled()
         gc.disable()                                            # no cycles are made here, only very many tuples
+        try:
+            ranks = self._expand(cap, once, index, order, gains, sizes, chances, nexts)
+        finally:
+            if collecting:
+                gc.enable()
+        self.size, self.expanded = len(order), len(self.actions)
+        place = np.full(self.size, -1, dtype=np.int32)          # the new number of every state
+        place[np.array(ranks, dtype=np.int64)] = np.arange(self.expanded)
+        place[place < 0] = np.arange(self.expanded, self.size)
+        self.index = dict(zip(index, place.tolist()))
+        self.capped = self.expanded < self.size
+        self.edges = len(chances)
+        # views, not copies, of the arrays
+        self._gains, self._chances = (np.frombuffer(a, dtype=np.float64) if a else np.zeros(0) for a in (gains, chances))
+        self._sizes, self._nexts = (np.frombuffer(a, dtype=np.int32) if a else np.zeros(0, dtype=np.int32)
+                                    for a in (sizes, nexts))
+        self._nexts = place[self._nexts]
+        self.plan._moves = {}                                   # only the building needs them
+
+    def _expand(self, cap, once, index, order, gains, sizes, chances, nexts):
+        """The loop of _build. Returns the states in the order in which they were expanded."""
+        model, choices, outcomes = self.model, self.plan.choices, self._outcomes
         level, waiting, ranks, at = [0], [[0]], [], 0
         while at < len(waiting):
             if not waiting[at]:
@@ -589,6 +645,9 @@ class Table:
             if cap is not None and len(order) > cap:
                 break
             if self.most_work and self.most_work[1] * len(ranks) + self.most_work[2] * len(chances) > self.most_work[0]:
+                break
+            if self.stop is not None and not len(ranks) & 127 and time.monotonic() > self.stop:
+                self.stopped = True
                 break
             level[here] = -1
             ranks.append(here)
@@ -619,20 +678,7 @@ class Table:
                     nexts.append(where)
                 gains.append(gain)
                 sizes.append(len(results))
-        if collecting:
-            gc.enable()
-        self.size, self.expanded = len(order), len(self.actions)
-        place = np.full(self.size, -1, dtype=np.int32)          # the new number of every state
-        place[np.array(ranks, dtype=np.int64)] = np.arange(self.expanded)
-        place[place < 0] = np.arange(self.expanded, self.size)
-        self.index = dict(zip(index, place.tolist()))
-        self.capped = self.expanded < self.size
-        self.edges = len(chances)
-        # views, not copies, of the arrays
-        self._gains, self._chances = (np.frombuffer(a, dtype=np.float64) if a else np.zeros(0) for a in (gains, chances))
-        self._sizes, self._nexts = (np.frombuffer(a, dtype=np.int32) if a else np.zeros(0, dtype=np.int32)
-                                    for a in (sizes, nexts))
-        self._nexts = place[self._nexts]
+        return ranks
 
     def _solve(self):
         """One layer is a few numpy operations on arrays that are allocated once. States with the same number of
@@ -743,19 +789,19 @@ class Controller:
 
     def _safe_table(self):
         """The table of _choose_table. If anything in it fails, the best table that was built, built again from its
-        recipe (the failure may have left the table itself half done), then the ones before it, then only RESET."""
+        recipe (the failure may have left the table itself half done), then the ones that were the best before it, then
+        all of them with fewer and fewer states (there may be no memory for more), then only RESET."""
         try:
             self.model = Model(self.game)
             return self._choose_table()
         except Exception as error:                              # never expected; MemoryError is one too
             self._failed(error)
-        while self._recipes:
-            plan, cap, most_work = self._recipes.pop()
+        for part, (plan, cap, most_work) in itertools.product((1, 4, 16, 64), self._recipes[::-1]):
             try:
                 horizon = int(self.game.horizon)
                 if time.monotonic() > START + 0.5 * (0.5 * horizon + 20):
                     break                                       # no time to build: RESET is better than a timeout
-                return Table(plan, horizon, cap, most_work=most_work)
+                return Table(plan, horizon, cap // part, most_work=most_work)
             except Exception as error:
                 self._failed(error)
         return OnlyReset()
@@ -768,7 +814,11 @@ class Controller:
     # so the same problem gets the same table everywhere. The clock only stops the search on a very slow machine.
     STATE_COST, EDGE_COST, LAYER_COST, CALL_COST = 3e-6, 6e-7, 4e-9, 2e-5
     RAW_EDGE = 1.3              # an outcome of a plan without rules costs this much more than one with rules
-    ROUTE_COST = 4e-7           # for each place reached by a search of routes (Plan._distances)
+    LARGE = 24                  # trucks, ferries and packages together: above it, building costs more for each state
+    TABLE_COST = 3e-4           # for every table, however small
+    PUSH_COST = 5e-6            # for every plan that _search_plans suggests
+    SLACK = 2                   # the work of a plan with rules may be so many times the estimate of its cap
+    HUB_WORK = 0.005            # of the time limit: the most work that one search for hubs may take
     BUDGET = 0.1              # of the time limit
     GROWTH_SHARE = 0.12         # of the budget, at most, for the plans that grow from one delivery
     ROUNDS = ((0.01, 0.15), (0.05, 0.25), (0.3, 0.6), (0.8, 1.0))      # shares of the budget: the limit of one plan, and
@@ -784,37 +834,48 @@ class Controller:
     def _choose_table(self):
         """The table with the largest value from the initial state, among the plans that the budget allows to try."""
         model, horizon = self.model, int(self.game.horizon)
-        limit = 0.5 * horizon + 20
+        limit = model.limit
         self._budget, self._stop = self.BUDGET * limit, START + 0.4 * limit
         whole = self._budget
         trucks, packages = range(len(model.truck_ids)), range(len(model.package_ids))
+        size = len(model.truck_ids) + len(model.ferry_ids) + len(model.package_ids)
+        large = max(1.0, size / self.LARGE)
+        self._state_cost, self._edge_cost = self.STATE_COST * large, self.EDGE_COST * large
         best = Table(Plan(model, (), (), ()), horizon)          # only RESET: always possible
-        everything = Plan(model)
-        able = {i: [k for k in packages if everything.can_carry(i, k)] for i in trucks}
+        # what a truck can deliver alone: it can move, the package fits, and its region has both ends of the way
+        start, region = model.initial[0], model.region
+        able = {i: [k for k in packages if model.success[i] > 0 and model.weight[k] <= model.capacity[i]
+                    and region[start[i]] == region[model.initial[2][k]] == region[model.goal[k]]] for i in trucks}
         carried = {k for i in trucks for k in able[i]}
         helpers = [i for i in trucks if able[i]]
         most = self.MAX_BYTES / (self.STATE_BYTES + (horizon + 1) / 2)
         seen, tried_cap, sizes, known = {}, {}, {}, {}
-        charged = [0]                                           # the route work already taken from the budget
+        charged = 0.0                                           # the part of model.work already taken from the budget
         recipe = None                                           # how to build best again, if it had to be dropped
 
         def hubs_of(i_set, k_set):
             key = frozenset(i_set), frozenset(k_set)
-            if key not in known:
-                known[key] = Plan(model, i_set, k_set).best_hubs()
+            if key not in known:                                # it needs the routes to every place
+                work = model.n * len(i_set) * (model.row_cost + 4 * Plan.PAIR_COST * len(k_set))
+                known[key] = Plan(model, i_set, k_set).best_hubs() if work <= self.HUB_WORK * limit and not self._late() else ()
             return known[key]
 
         def attempt(i_set, k_set, share, reduced=True, size=0, expected=0, fill=False, hubs=False, collect=False, queue=()):
             """Build and value one plan, with at most this share of the whole budget. With a size, the packages
             are handled in groups of at most this size. Returns (value, capped, states), or None if it was not built:
             the plan is expected to be over the cap, or the budget is over."""
-            nonlocal best, recipe
+            nonlocal best, recipe, charged
             key = frozenset(i_set), frozenset(k_set), reduced, size, fill, hubs, collect, tuple(queue)
+            self._budget -= model.work - charged                # routes, groups and hubs since the last time
+            charged = model.work
             budget = self._budget - self.LAYER_COST * horizon * best.edges
-            if budget <= 0 or time.monotonic() > self._stop:
+            if reduced:                                         # the routes that the plan may need
+                budget -= len(i_set) * len(Plan.places_of(model, k_set)) * model.row_cost
+            if budget <= 0 or self._late():
                 return seen.get(key)
             # 3.5 edges for each state, fewer with a queue; the best table is solved once more, for its policy
-            per_state = self.STATE_COST + (2.5 if queue else 3.5) * (self.EDGE_COST + self.LAYER_COST * (horizon + min(horizon, Table.LOOK)))
+            layers = self.LAYER_COST * (horizon + min(horizon, Table.LOOK))
+            per_state = self._state_cost + (2.5 if queue else 3.5) * (self._edge_cost + layers)
             cap = max(100, int(min(min(share * whole, 0.95 * budget) / per_state, most if reduced else most / 2)))
             if key in seen and (not seen[key][1] or cap < 1.3 * tried_cap[key]):
                 return seen[key]                                # it was complete, or this cap would change little
@@ -827,15 +888,17 @@ class Controller:
                 best.drop()
             plan = Plan(model, i_set, k_set, reduced=reduced, fill=fill, hubs=hubs_of(i_set, k_set) if hubs else (),
                         queue=queue, collect=collect, relay=bool(queue and hubs))
-            self._budget -= self.ROUTE_COST * (model.__dict__.get("route_work", 0) - charged[0])   # new routes, here or in hubs_of
-            charged[0] = model.__dict__.get("route_work", 0)
             if size:
                 plan.groups = plan.make_groups(size)
             # the cap of states assumes 3.5 outcomes for each. Without rules there are many more, and each costs more to
-            # find, so the estimated work of such a table is capped by the same budget
-            most_work = None if reduced else (min(share * whole, 0.95 * budget), self.STATE_COST,
-                                              self.RAW_EDGE * (self.EDGE_COST + self.LAYER_COST * (horizon + min(horizon, Table.LOOK))))
-            table = Table(plan, horizon, cap, keep_policy=False, most_work=most_work)
+            # find, so the estimated work of such a table is capped by the same budget. With rules there may be more too,
+            # if a ferry has many ports
+            work = min(share * whole, 0.95 * budget)
+            most_work = ((self.SLACK * work, self._state_cost, self._edge_cost + layers) if reduced else
+                         (work, self._state_cost, self.RAW_EDGE * (self._edge_cost + layers)))
+            table = Table(plan, horizon, cap, keep_policy=False, most_work=most_work, stop=self._stop)
+            if table.stopped:                                   # to build it again as it is, without the clock
+                table.cap = cap = table.size - 1
             self._budget -= self._work(table)
             seen[key] = table.value, table.capped, table.size
             self.tried.append((sorted(i_set), sorted(k_set), size, table.size, table.capped, table.value, fill, hubs, collect, queue))
@@ -852,8 +915,11 @@ class Controller:
 
     def _work(self, table):
         """The estimated seconds of building and valuing a table once."""
-        return (self.STATE_COST * table.expanded + self.CALL_COST * min(table.horizon, Table.LOOK)
-                + table.edges * (self.EDGE_COST + self.LAYER_COST * min(table.horizon, Table.LOOK)))
+        return (self.TABLE_COST + self._state_cost * table.expanded + self.CALL_COST * min(table.horizon, Table.LOOK)
+                + table.edges * (self._edge_cost + self.LAYER_COST * min(table.horizon, Table.LOOK)))
+
+    def _late(self):
+        return time.monotonic() > self._stop
 
     def _search(self, attempt, hubs_of, helpers, carried, able, best):
         """The order in which plans are tried: one truck, then small sets that grow, then plans for all the packages."""
@@ -891,14 +957,17 @@ class Controller:
         the states by what the same kind of change did the last time (GROWTH at first), and the value by what it did
         lately (gain). The plan with the largest expected value is tried first. The search
         runs in rounds: a plan that is over the limit of one round waits for the next one, where the limit is larger."""
-        whole = Plan(self.model, ranked, carried).regions()     # groups of this size are the separate regions
+        model, start = self.model, self.model.initial[0]
+        counts = {}
+        for k in carried:
+            counts[model.region[model.goal[k]]] = counts.get(model.region[model.goal[k]], 0) + 1
+        whole = max(counts.values())                            # groups of this size are the separate regions
         whole = 0 if whole == len(carried) else whole           # 0: no groups
         biggest = whole or len(carried)
         growth, done, waiting, count, built, gain, leader = dict(self.GROWTH), {}, [], itertools.count(), {}, {}, {}
         whole_budget = self._budget
-        everything = Plan(self.model, ranked, carried)          # the order of a queue matters only inside a region
-        start = self.model.initial[0]
-        part = {i: min(q for q in ranked if everything.dist[i][start[q]][start[i]] < INFINITY) for i in ranked}
+        # the order of a queue matters only inside a region
+        part = {i: min(q for q in ranked if model.region[start[q]] == model.region[start[i]]) for i in ranked}
 
         def build(plan, share, expected=0):
             team, queue, size, hubs, collect, fill = plan
@@ -911,6 +980,7 @@ class Controller:
         def push(value, change, plan):
             """Suggest a plan. It may come again from another plan, if that one is better or expects fewer states."""
             team, queue = plan[:2]
+            model.work += self.PUSH_COST * (1 + len(team) / 10)
             plan = (tuple(sorted(team, key=part.get)) if queue else tuple(sorted(team)),) + plan[1:]
             expected = states_of(change)
             old = done.get(plan)
@@ -945,27 +1015,28 @@ class Controller:
                 kind = name, queue
                 push(value * min(max(gain.get(kind, 1.0), 1.0), self.MOST_GAIN), (kind, times, value, states), new)
 
-        covers = lambda team: carried <= {k for i in team for k in able[i]}
+        can = {i: frozenset(able[i]) for i in ranked}
+        covers = lambda team: carried <= frozenset().union(*[can[i] for i in team])
 
-        def cover(team):
-            """A small team that starts with this one and can carry everything: the most useful truck is added each time."""
-            team, left = list(team), carried - {k for i in team for k in able[i]}
+        def cover(i):
+            """A small team that starts with truck i and can carry everything: the most useful truck is added each time."""
+            team, left = [i], carried - can[i]
             while left:
-                team.append(max(ranked, key=lambda i: len(left & set(able[i]))))        # the first one of the best
-                left = left - set(able[team[-1]])
+                team.append(max(ranked, key=lambda q: len(left & can[q])))              # the first one of the best
+                left = left - can[team[-1]]
             return tuple(team)
 
         # every team of the least size, in every order; if there are too many, one good team from each truck
         if 2 ** len(ranked) <= self.MOST_TEAMS:
             least = min((n for n in range(1, len(ranked) + 1) if any(map(covers, itertools.combinations(ranked, n)))), default=0)
         else:
-            least = min(len(cover((i,))) for i in ranked)
+            least = min(len(cover(i)) for i in ranked)
         for queue in (True, False):
             for number in {least, max(2, least)} if 0 < least <= len(ranked) else ():
                 if math.perm(len(ranked), number) <= self.MOST_TEAMS:
                     teams = (itertools.permutations if queue else itertools.combinations)(ranked, number)
                 else:
-                    teams = [cover((i,)) for i in ranked]
+                    teams = [cover(i) for i in ranked]
                 for team in teams:
                     if covers(team):
                         push(0.0, None, (team, queue, 1, False, queue, True))
@@ -973,7 +1044,7 @@ class Controller:
         self._budget -= aside
         for limit, share in self.ROUNDS:
             late, keep, now = [], (1 - share) * self._budget, set()
-            while waiting and self._budget > keep:
+            while waiting and self._budget > keep and not self._late():
                 value, _, change, least_size, plan = heapq.heappop(waiting)
                 if plan in now or plan in built and not built[plan][1]:
                     continue                                    # it came twice
