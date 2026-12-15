@@ -12,6 +12,7 @@ import numpy as np
 
 id = ["No numbers - I'm special!"]
 
+FRESH = 5.0                     # seconds: a controller that is made later than this after the import is not the first run
 RESET_STEPS = 5                 # the steps RESET takes; every other action takes 1
 RESET = ("RESET",)
 
@@ -785,6 +786,8 @@ class Controller:
         self.tried = []                 # what the search built, for the tests
         self._recipes = []              # (plan, cap, most_work) of the last tables that were the best, see _safe_table
         self.model = self.table = None
+        now = time.monotonic()
+        self._start = START if now - START < FRESH else now     # a run is never charged for the runs before it
         self.table = self._safe_table()
 
     def _safe_table(self):
@@ -799,7 +802,7 @@ class Controller:
         for part, (plan, cap, most_work) in itertools.product((1, 4, 16, 64), self._recipes[::-1]):
             try:
                 horizon = int(self.game.horizon)
-                if time.monotonic() > START + 0.5 * (0.5 * horizon + 20):
+                if time.monotonic() > self._start + 0.5 * (0.5 * horizon + 20):
                     break                                       # no time to build: RESET is better than a timeout
                 return Table(plan, horizon, cap // part, most_work=most_work)
             except Exception as error:
@@ -836,7 +839,7 @@ class Controller:
         """The table with the largest value from the initial state, among the plans that the budget allows to try."""
         model, horizon = self.model, int(self.game.horizon)
         limit = model.limit
-        self._budget, self._stop = self.BUDGET * limit, START + 0.4 * limit
+        self._budget, self._stop = self.BUDGET * limit, self._start + 0.4 * limit
         whole = self._budget
         trucks, packages = range(len(model.truck_ids)), range(len(model.package_ids))
         size = len(model.truck_ids) + len(model.ferry_ids) + len(model.package_ids)
