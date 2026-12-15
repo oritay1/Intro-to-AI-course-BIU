@@ -255,7 +255,14 @@ class Plan:
                            for s, d in zip(model.success, model.death)]
         self.leave_cost = [1 / s if s > 0 else float("inf") for s in model.success]
         self.sail_cost = [1 / s if s > 0 else 10.0 for s in model.ferry_success]
-        self.dist = {i: [self._distances(i, g) for g in range(model.n)] for i in self.trucks}
+        # they depend only on the truck and the ferries, so they are kept in the model for every plan
+        cache = model.__dict__.setdefault("routes", {})
+        for i in self.trucks:
+            key = i, self.ferries
+            if key not in cache:
+                cache[key] = [self._distances(i, g) for g in range(model.n)]
+                model.__dict__["route_work"] = model.__dict__.get("route_work", 0) + model.n * model.n   # for the budget
+        self.dist = {i: cache[i, self.ferries] for i in self.trucks}
 
     def _distances(self, i, goal):
         model = self.model
@@ -536,9 +543,10 @@ class Table:
     LOOK = 200                  # while plans are compared, only so many layers are computed
     PACKED = 14                 # two choices share a byte of the policy if no state has more choices than this
 
-    def __init__(self, plan, horizon, cap=None, keep_values=False, keep_policy=True):
+    def __init__(self, plan, horizon, cap=None, keep_values=False, keep_policy=True, most_work=None):
         self.plan, self.model, self.horizon = plan, plan.model, horizon
         self.keep_values, self.keep_policy, self.cap = keep_values, keep_policy, cap
+        self.most_work = most_work              # (seconds, per state, per outcome): a cap on the estimated work too
         self._build(cap)
         self._solve()
 
@@ -579,6 +587,8 @@ class Table:
             if level[here] != at:                               # it was already expanded
                 continue
             if cap is not None and len(order) > cap:
+                break
+            if self.most_work and self.most_work[1] * len(ranks) + self.most_work[2] * len(chances) > self.most_work[0]:
                 break
             level[here] = -1
             ranks.append(here)
@@ -724,14 +734,17 @@ class Controller:
     # The work of the constructor is counted in estimated seconds (measured once, on a fast laptop), not by the clock,
     # so the same problem gets the same table everywhere. The clock only stops the search on a very slow machine.
     STATE_COST, EDGE_COST, LAYER_COST, CALL_COST = 3e-6, 6e-7, 4e-9, 2e-5
+    RAW_EDGE = 1.3              # an outcome of a plan without rules costs this much more than one with rules
+    ROUTE_COST = 4e-7           # for each place reached by a search of routes (Plan._distances)
     BUDGET = 0.1              # of the time limit
     GROWTH_SHARE = 0.12         # of the budget, at most, for the plans that grow from one delivery
     ROUNDS = ((0.01, 0.15), (0.05, 0.25), (0.3, 0.6), (0.8, 1.0))      # shares of the budget: the limit of one plan, and
                                 # of what is left for the round, see _search_plans
     MOST_GAIN = 1.2             # the largest factor that a change is expected to add to the value
     RELAX_SHARE = 0.15          # of the rest, for the last step of _search_plans
+    RELAY_SHARE, RELAYS = 0.04, 3  # an extra share of the budget for relays, and how many queues get one
     GROWTH = {("size", False): 3, ("size", True): 3, ("truck", False): 25, ("truck", True): 13, ("hubs", False): 4,
-              ("hubs", True): 12, ("relay", True): 1}      # see _search_plans
+              ("hubs", True): 12}      # see _search_plans
     STATE_BYTES, MAX_BYTES = 600, 3e8
 
     def _choose_table(self):
@@ -748,6 +761,7 @@ class Controller:
         helpers = [i for i in trucks if able[i]]
         most = self.MAX_BYTES / (self.STATE_BYTES + (horizon + 1) / 2)
         seen, tried_cap, sizes, known = {}, {}, {}, {}
+        charged = [0]                                           # the route work already taken from the budget
         recipe = None                                           # how to build best again, if it had to be dropped
 
         def hubs_of(i_set, k_set):
@@ -774,14 +788,20 @@ class Controller:
                 return None
             tried_cap[key] = cap
             if recipe is None and best.size > 0.2 * most:       # no room for two large tables at once
-                recipe = best.plan, best.cap
+                recipe = best.plan, best.cap, best.most_work
                 self._budget -= self._work(best)
                 best.drop()
             plan = Plan(model, i_set, k_set, reduced=reduced, fill=fill, hubs=hubs_of(i_set, k_set) if hubs else (),
                         queue=queue, collect=collect, relay=bool(queue and hubs))
+            self._budget -= self.ROUTE_COST * (model.__dict__.get("route_work", 0) - charged[0])   # new routes, here or in hubs_of
+            charged[0] = model.__dict__.get("route_work", 0)
             if size:
                 plan.groups = plan.make_groups(size)
-            table = Table(plan, horizon, cap, keep_policy=False)
+            # the cap of states assumes 3.5 outcomes for each. Without rules there are many more, and each costs more to
+            # find, so the estimated work of such a table is capped by the same budget
+            most_work = None if reduced else (min(share * whole, 0.95 * budget), self.STATE_COST,
+                                              self.RAW_EDGE * (self.EDGE_COST + self.LAYER_COST * (horizon + min(horizon, Table.LOOK))))
+            table = Table(plan, horizon, cap, keep_policy=False, most_work=most_work)
             self._budget -= self._work(table)
             seen[key] = table.value, table.capped, table.size
             self.tried.append((sorted(i_set), sorted(k_set), size, table.size, table.capped, table.value, fill, hubs, collect, queue))
@@ -790,9 +810,13 @@ class Controller:
             return seen[key]
 
         if helpers:
-            self._search(attempt, hubs_of, helpers, carried, able, lambda: best)
+            try:
+                self._search(attempt, hubs_of, helpers, carried, able, lambda: best)
+            except Exception as error:                          # never expected: the best table so far is still valid
+                self.fallbacks += 1
+                self.fallback_reason = repr(error)
         if recipe is not None:
-            return Table(recipe[0], horizon, recipe[1])
+            return Table(recipe[0], horizon, recipe[1], most_work=recipe[2])
         return best.add_policy()
 
     def _work(self, table):
@@ -832,7 +856,7 @@ class Controller:
 
     def _search_plans(self, attempt, hubs_of, ranked, carried, able):
         """Best first search over the plans that handle every package. A plan here is (team, queue, size of the groups,
-        hubs, collect, fill), and a queue with hubs is a relay. It starts from small ones and changes one thing at a time. A change is expected to multiply
+        hubs, collect, fill). It starts from small ones and changes one thing at a time. A change is expected to multiply
         the states by what the same kind of change did the last time (GROWTH at first), and the value by what it did
         lately (gain). The plan with the largest expected value is tried first. The search
         runs in rounds: a plan that is over the limit of one round waits for the next one, where the limit is larger."""
@@ -840,6 +864,7 @@ class Controller:
         whole = 0 if whole == len(carried) else whole           # 0: no groups
         biggest = whole or len(carried)
         growth, done, waiting, count, built, gain, leader = dict(self.GROWTH), {}, [], itertools.count(), {}, {}, {}
+        whole_budget = self._budget
         everything = Plan(self.model, ranked, carried)          # the order of a queue matters only inside a region
         start = self.model.initial[0]
         part = {i: min(q for q in ranked if everything.dist[i][start[q]][start[i]] < INFINITY) for i in ranked}
@@ -876,7 +901,7 @@ class Controller:
             leader[same] = value
             changes = []                                        # (what changes, how many times, the new plan)
             if size and size != whole:
-                changes.append(("size", biggest - size, (team, queue, whole, hubs, collect, fill)))
+                changes.append(("size", max(1, biggest - size), (team, queue, whole, hubs, collect, fill)))
                 if size + 1 < biggest:
                     changes.append(("size", 1, (team, queue, size + 1, hubs, collect, fill)))
             for i in ranked:
@@ -885,8 +910,6 @@ class Controller:
                     changes += [("truck", 1, (new, queue, size, hubs, collect, fill)) for new in teams]
             if not hubs and len(team) > 1 and hubs_of(team, carried):
                 changes.append(("hubs", 1, (team, False, size, True, False, fill)))
-            if not hubs and queue and len(team) > 1 and hubs_of(team, carried):
-                changes.append(("relay", 1, (team, True, size, True, collect, fill)))
             for name, times, new in changes:
                 kind = name, queue
                 push(value * min(max(gain.get(kind, 1.0), 1.0), self.MOST_GAIN), (kind, times, value, states), new)
@@ -930,6 +953,18 @@ class Controller:
                 result = build((team, queue, size, hubs, False, True), 0.8, 2 * states)
                 states = result[2] if result else states
             build((team, queue, size, hubs, False, False), 0.8, 4 * states)
+        # a relay: the best queues again, with the packages gathered in a hub first. It has its own small budget, so the
+        # plans above do not depend on it
+        left = self._budget                                     # what the plans above left is not for relays
+        self._budget += self.RELAY_SHARE * whole_budget
+        # every queue that was suggested, built or not (a relay has far fewer states, so a queue too large may fit)
+        queues = sorted((-(built[plan][0] if plan in built else done[plan][0]), plan in built and built[plan][2], plan)
+                        for plan in done if plan[1] and not plan[3] and len(plan[0]) > 1)
+        for value, states, (team, queue, size, hubs, collect, fill) in queues[:self.RELAYS]:
+            if hubs_of(team, carried):                          # without groups first: a relay keeps the order itself
+                for each in dict.fromkeys((whole, size)):
+                    if self._budget > left:
+                        build((team, True, each, True, collect, fill), self.RELAY_SHARE)   # far fewer states than the queue
 
     def choose_next_action(self, state):
         """Return one legal action string. Whatever _decide does, the string returned is legal."""
