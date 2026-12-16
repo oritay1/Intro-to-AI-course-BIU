@@ -3,6 +3,7 @@ import gc
 import heapq
 import itertools
 import math
+import re
 import time
 from array import array
 
@@ -15,6 +16,10 @@ id = ["No numbers - I'm special!"]
 FRESH = 5.0                     # seconds: a controller that is made later than this after the import is not the first run
 RESET_STEPS = 5                 # the steps RESET takes; every other action takes 1
 RESET = ("RESET",)
+LONGEST_ID = 18                 # digits: the engine reads no longer number in an action
+ACTION = re.compile(r"RESET|(?:DRIVE|LOAD|UNLOAD|BOARD|SAIL|DISEMBARK|RESCUE)"
+                    r"\{(?:0|-?[1-9][0-9]{0,17})(?:,(?:0|-?[1-9][0-9]{0,17}))*\}")
+TINY = 2.2250738585072014e-308  # below it a probability has lost its precision, and 1 / it may be infinite
 
 
 class Model:
@@ -54,11 +59,14 @@ class Model:
         self.mean_reward = [sum(r) / len(r) for r in self.rewards]
         self.goal_reward = game.goal_reward
         self.initial = self.compact(game.initial_state)
+        # what may appear in an action: the plans leave out every truck, ferry and package whose ID is too long
+        self.trucks, self.ferries, self.packages = ([a for a, x in enumerate(ids) if abs(x) < 10 ** LONGEST_ID]
+                                                    for ids in (self.truck_ids, self.ferry_ids, self.package_ids))
         # for the plans: the ferries of every port, the region of every place (what roads and all the ferries connect),
         # and what several plans share. work: the estimated seconds of all that is not the building of tables
         self.port_ferries = [[] for _ in range(self.n)]
-        for j, ports in enumerate(self.ferry_ports):
-            for l in ports:
+        for j in self.ferries:
+            for l in self.ferry_ports[j]:
                 self.port_ferries[l].append(j)
         self.region = [-1] * self.n
         for seed in range(self.n):
@@ -260,9 +268,9 @@ class Plan:
         self.relay = relay
         self.queue, self.collect = tuple(queue), collect
         self.model, self.reduced, self.groups, self.fill, self.hubs = model, reduced, groups, fill, frozenset(hubs)
-        self.trucks = frozenset(range(len(model.truck_ids)) if trucks is None else trucks)
-        self.packages = frozenset(range(len(model.package_ids)) if packages is None else packages)
-        self.ferries = frozenset(range(len(model.ferry_ids)) if ferries is None else ferries)
+        self.trucks = frozenset(model.trucks if trucks is None else trucks)
+        self.packages = frozenset(model.packages if packages is None else packages)
+        self.ferries = frozenset(model.ferries if ferries is None else ferries)
         if reduced:
             if ferries is None:
                 self._drop_useless_ferries(self.DROP_WORK * model.limit)
@@ -307,7 +315,7 @@ class Plan:
         model = self.model
         self.drive_cost = [(1 + self.DEATH_WEIGHT * d) / s if s > 0 else INFINITY for s, d in zip(model.success, model.death)]
         self.leave_cost = [1 / s if s > 0 else INFINITY for s in model.success]
-        self.sail_cost = [1 / s if s > 0 else 10.0 for s in model.ferry_success]
+        self.sail_cost = [1 / s if s >= TINY else 10.0 for s in model.ferry_success]
         self.dist = {}
         for i in self.trucks:                                   # they depend only on the truck and the ferries: shared by the plans
             key = i, self.ferries
@@ -574,6 +582,7 @@ class Table:
     """
 
     LEVELS = 4                  # the levels of a factor e in probability, see _build
+    RAREST = 710                # no ratio of two floats has a larger log, except infinity (a tiny p)
     LOOK = 200                  # while plans are compared, only so many layers are computed
     PACKED = 14                 # two choices share a byte of the policy if no state has more choices than this
 
@@ -662,7 +671,7 @@ class Table:
                 for p, package, finished, after in results:
                     if package >= 0:
                         gain += p * (model.mean_reward[package] + (model.goal_reward if finished else 0))
-                    rank = at if p >= most else at + int(self.LEVELS * math.log(most / p) + 0.5)
+                    rank = at if p >= most else at + int(self.LEVELS * min(math.log(most / p), self.RAREST) + 0.5)
                     where = index.get(after)
                     if where is None:
                         where = len(order)
@@ -824,6 +833,7 @@ class Controller:
     HUB_WORK = 0.005            # of the time limit: the most work that one search for hubs may take
     BUDGET = 0.1              # of the time limit
     GROWTH_SHARE = 0.12         # of the budget, at most, for the plans that grow from one delivery
+    FEW, SINGLES_SHARE = 5, 0.25  # with more trucks than FEW the search starts with the promising deliveries, see _search
     ROUNDS = ((0.01, 0.15), (0.05, 0.25), (0.3, 0.6), (0.8, 1.0))      # shares of the budget: the limit of one plan, and
                                 # of what is left for the round, see _search_plans
     MOST_GAIN = 1.2             # the largest factor that a change is expected to add to the value
@@ -841,7 +851,7 @@ class Controller:
         limit = model.limit
         self._budget, self._stop = self.BUDGET * limit, self._start + 0.4 * limit
         whole = self._budget
-        trucks, packages = range(len(model.truck_ids)), range(len(model.package_ids))
+        trucks, packages = model.trucks, model.packages
         size = len(model.truck_ids) + len(model.ferry_ids) + len(model.package_ids)
         large = max(1.0, size / self.LARGE)
         self._state_cost, self._edge_cost = self.STATE_COST * large, self.EDGE_COST * large
@@ -927,23 +937,56 @@ class Controller:
 
     def _search(self, attempt, hubs_of, helpers, carried, able, best):
         """The order in which plans are tried: one truck, then small sets that grow, then plans for all the packages."""
-        alone = {i: attempt([i], able[i], 0.1) or (0.0, True, 0) for i in helpers}
-        ranked = sorted(helpers, key=lambda i: (-alone[i][0], i))
+        share = min(0.1, 0.5 / len(helpers))
+        if len(helpers) <= self.FEW:
+            singles, alone = [(i, k) for i in helpers for k in able[i]], {}
+            turn = helpers
+        else:
+            # many trucks: first the most promising single deliveries, then the most promising trucks, each with a part of
+            # the budget that also pays for the routes. What is left is for the plans that come next
+            whole, singles = self._budget, self._promising(helpers, able)
+            for i, k in singles:
+                if self._budget <= (1 - self.SINGLES_SHARE) * whole or self._late():
+                    break
+                attempt([i], [k], 0.01)
+            turn, alone, singles = list(dict.fromkeys([i for i, _ in singles])), {}, []
+        for i in turn:
+            if len(helpers) > self.FEW and self._budget <= 0.5 * whole:
+                break
+            alone[i] = attempt([i], able[i], share) or (0.0, True, 0)
+        ranked = sorted(turn, key=lambda i: (-alone[i][0] if i in alone else 0.0, 0 if len(helpers) <= self.FEW else turn.index(i), i))
         if len(helpers) == 1 and not alone[helpers[0]][1]:
             return
         aside = (1 - self.GROWTH_SHARE) * self._budget
         self._budget -= aside
-        self._grow(attempt, helpers, carried, able, best)
+        self._grow(attempt, turn, carried, singles, best)
         self._budget += aside
         self._search_plans(attempt, hubs_of, ranked, carried, able)
         if best().size < 10000:                                  # a tiny map may do without any rule
-            attempt(range(len(self.model.truck_ids)), range(len(self.model.package_ids)), 0.9, reduced=False)
+            attempt(self.model.trucks, self.model.packages, 0.9, reduced=False)
 
-    def _grow(self, attempt, helpers, carried, able, best):
-        """The best single delivery, then one more truck or one more package as long as the value rises."""
+    def _promising(self, helpers, able):
+        """Every (truck, package) that the truck can deliver, the best guess of the reward for a step first: the mean reward
+        over the weight of the way. The ways are measured once, for the most reliable truck, so it is cheap."""
+        model, start = self.model, self.model.initial
+        cost = {i: (1 + Plan.DEATH_WEIGHT * model.death[i]) / model.success[i] for i in helpers}
+        least = min(helpers, key=lambda i: (cost[i], i))
+        if cost[least] == INFINITY:
+            return [(i, k) for i in helpers for k in able[i]]
+        dist = Routes(model, cost[least], 1 / model.success[least], Plan(model, (), (), ()).sail_cost, frozenset(model.ferries))
+        rows = []
         for i in helpers:
             for k in able[i]:
-                attempt([i], [k], 0.01)
+                way = dist[start[2][k]][start[0][i]] + dist[model.goal[k]][start[2][k]] + 2 * cost[least]
+                value = model.mean_reward[k] / (way * (cost[i] / cost[least]) + RESET_STEPS)
+                rows.append((-value, i, k))
+        model.work += 4 * Plan.PAIR_COST * len(rows)
+        return [(i, k) for _, i, k in sorted(rows)]
+
+    def _grow(self, attempt, helpers, carried, singles, best):
+        """The best single delivery, then one more truck or one more package as long as the value rises."""
+        for i, k in singles:
+            attempt([i], [k], 0.01)
         while True:
             base = best()
             i_set, k_set = base.plan.trucks, base.plan.packages
@@ -1137,7 +1180,9 @@ class Controller:
             compact = self.model.compact(state)
             action = self._decide(compact, self.game.get_steps_left())
             if action in self.model.legal_actions(compact):
-                return self.model.encode(action)
+                text = self.model.encode(action)
+                if ACTION.fullmatch(text):
+                    return text
             reason = f"illegal action {action!r} in {state!r}"
         except Exception as error:
             reason = repr(error)
