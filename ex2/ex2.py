@@ -1,4 +1,19 @@
-"""Assignment 2: a controller for the stochastic Island Logistics domain (work in progress)."""
+"""Assignment 2: a controller for the stochastic Island Logistics domain.
+
+Use of AI (as section 9 of the assignment asks):
+- Claude Code (Anthropic, model Claude Opus 5.5), an AI coding agent, wrote the code of this file and the tests
+  around it, and ran them, under my direction. I gave it the requirements and the working rules, and I approved or
+  rejected every stage.
+- Claude in the claude.ai chat (Anthropic) was my advisor and reviewer. It explained the agent's work to me,
+  criticized it, and drafted the instructions that I sent to the agent.
+- Separate Claude Code sessions, with no context of the work, reviewed the file as external checkers. What they
+  found was fixed, and the fixes went through all the tests again.
+My part: I set the goals and the rules of the work. Among them: a written proof before every change of the search,
+an independent exhaustive checker, and the same results as the official checker. I decided what to adopt and what
+to drop, and I ran the checks on the university server myself. I understand the design: the problem is solved as an
+MDP by backward dynamic programming (finite-horizon Bellman backups) over a restricted set of actions, and the
+search chooses, within a time budget, the restriction whose table has the largest value.
+"""
 import gc
 import heapq
 import itertools
