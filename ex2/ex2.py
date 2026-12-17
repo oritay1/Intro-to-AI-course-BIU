@@ -937,7 +937,6 @@ class Controller:
 
     def _search(self, attempt, hubs_of, helpers, carried, able, best):
         """The order in which plans are tried: one truck, then small sets that grow, then plans for all the packages."""
-        share = min(0.1, 0.5 / len(helpers))
         if len(helpers) <= self.FEW:
             singles, alone = [(i, k) for i in helpers for k in able[i]], {}
             turn = helpers
@@ -953,7 +952,7 @@ class Controller:
         for i in turn:
             if len(helpers) > self.FEW and self._budget <= 0.5 * whole:
                 break
-            alone[i] = attempt([i], able[i], share) or (0.0, True, 0)
+            alone[i] = attempt([i], able[i], 0.1) or (0.0, True, 0)
         ranked = sorted(turn, key=lambda i: (-alone[i][0] if i in alone else 0.0, 0 if len(helpers) <= self.FEW else turn.index(i), i))
         if len(helpers) == 1 and not alone[helpers[0]][1]:
             return
